@@ -100,7 +100,7 @@ class DespacharWhatsapp extends Command
         // Rondas: en cada una, el mensaje pendiente más antiguo de cada empresa
         $despachados = 0;
         for ($ronda = 0; $ronda < 1000 && $despachados < $cupo; $ronda++) {
-            $ids = DB::table('envios_whatsapp')
+            $ids = DB::connection('eco')->table('envios_whatsapp')
                 ->selectRaw('MIN(id) as id')
                 ->where('status', EnvioWhatsapp::STATUS_EN_COLA)
                 ->whereNull('despachado_at')
@@ -124,18 +124,18 @@ class DespacharWhatsapp extends Command
 
     private function contarDespachados($desde): int
     {
-        return DB::table('envios_whatsapp')->where('despachado_at', '>=', $desde)->count();
+        return DB::connection('eco')->table('envios_whatsapp')->where('despachado_at', '>=', $desde)->count();
     }
 
     private function despachar(int $id): bool
     {
-        $fila = DB::table('envios_whatsapp')->where('id', $id)->first();
+        $fila = DB::connection('eco')->table('envios_whatsapp')->where('id', $id)->first();
         if (!$fila) {
             return false;
         }
 
         // Reclamar la fila (evita doble despacho)
-        $reclamado = DB::table('envios_whatsapp')
+        $reclamado = DB::connection('eco')->table('envios_whatsapp')
             ->where('id', $id)
             ->whereNull('despachado_at')
             ->update(['despachado_at' => now()]);
@@ -162,19 +162,19 @@ class DespacharWhatsapp extends Command
             )->onQueue('whatsapp');
         } catch (\Throwable $e) {
             // Redis caído u otro fallo al encolar: devolver la fila y cortar el ciclo
-            DB::table('envios_whatsapp')->where('id', $id)->update(['despachado_at' => null]);
+            DB::connection('eco')->table('envios_whatsapp')->where('id', $id)->update(['despachado_at' => null]);
             throw $e;
         }
 
         // Ya está en la cola: no dejar datos personales duplicados en la tabla
-        DB::table('envios_whatsapp')->where('id', $id)->update(['payload' => null]);
+        DB::connection('eco')->table('envios_whatsapp')->where('id', $id)->update(['payload' => null]);
 
         return true;
     }
 
     private function marcarFallido(object $fila, string $motivo): void
     {
-        DB::table('envios_whatsapp')->where('id', $fila->id)->update([
+        DB::connection('eco')->table('envios_whatsapp')->where('id', $fila->id)->update([
             'status' => EnvioWhatsapp::STATUS_FALLIDO,
         ]);
 

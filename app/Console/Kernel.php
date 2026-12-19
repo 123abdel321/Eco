@@ -12,7 +12,9 @@ class Kernel extends ConsoleKernel
      */
     protected function schedule(Schedule $schedule): void
     {
-        // $schedule->command('inspire')->hourly();
+        // Vive ~55 s por ejecución; en segundo plano para no bloquear otras tareas.
+        // El propio comando usa un lock para que solo haya un despachador a la vez.
+        $schedule->command('whatsapp:despachar')->everyMinute()->runInBackground();
     }
 
     /**

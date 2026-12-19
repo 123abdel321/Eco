@@ -116,7 +116,7 @@ class WhatsappController extends Controller
 
             // 6. Guardar el payload. NO se despacha aquí: el comando whatsapp:despachar
             //    lo encola cuando hay cupo, repartiendo equitativamente entre empresas.
-            DB::table('envios_whatsapp')->where('id', $envioWhatsapp->id)->update([
+            DB::connection('eco')->table('envios_whatsapp')->where('id', $envioWhatsapp->id)->update([
                 'payload' => json_encode([
                     'content_sid' => $template->content_sid,
                     'parameters' => $request->parameters,

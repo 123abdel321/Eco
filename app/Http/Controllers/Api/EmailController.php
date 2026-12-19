@@ -2,17 +2,16 @@
 
 namespace App\Http\Controllers\Api;
 
-use DB;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use App\Http\Controllers\Controller;
 //JOBS
 use App\Jobs\SendSingleEmail;
 //MODELS
-use App\Models\User;
 use App\Models\CredencialEnvio;
 use App\Models\Sistema\EnvioEmail;
 use App\Models\Sistema\EnvioEmailDetalle;
@@ -20,107 +19,83 @@ use App\Models\Sistema\ConfiguracionEnvio;
 
 class EmailController extends Controller
 {
+    // Columnas reales por las que se permite filtrar en list()
+    private const FILTRABLES = ['contexto', 'message_id'];
+
     public function send(Request $request)
     {
         $user = Auth::user();
-        $envioEmail = null; // Inicializamos a null
-        $usaCredencialesPropias = false;
-        $credencialUsuario = null;
-
-        // 1. Definición de la Validación
-        $validator = Validator::make($request->all(), [
-            'aplicacion' => 'required|string',
-            'email' => 'required|email',
-            'asunto' => 'required|string|max:255',
-            'html' => 'required|string',
-            'from_name' => 'nullable|string',
-            'archivos' => 'nullable|array',
-            'archivos.*.contenido' => 'required|string',
-            'archivos.*.nombre' => 'required|string',
-            'archivos.*.mime' => 'nullable|string',
-            'metadata' => 'nullable|array', // Lo hacemos nullable aquí para usar el coalescing operator
-            'filter_metadata' => 'nullable|array',
-        ]);
+        $envioEmail = null;
+        $cacheKeyIdempotencia = null;
 
         try {
-            // --- 2. Pre-chequeo y Creación del Registro Principal (INTENTO) ---
+            // 1. Validación PRIMERO (antes de tocar la BD)
+            $validator = Validator::make($request->all(), [
+                'aplicacion' => 'required|string|max:255',
+                'email' => 'required|email|max:255',
+                'asunto' => 'required|string|max:255',
+                'html' => 'required|string|max:2000000',
+                'from_name' => 'nullable|string|max:100',
+                'archivos' => 'nullable|array|max:10',
+                'archivos.*.contenido' => 'required|string|max:10485760', // ~7.5 MB reales en base64
+                'archivos.*.nombre' => 'required|string|max:255',
+                'archivos.*.mime' => 'nullable|string|max:100',
+                'metadata' => 'nullable|array',
+                'filter_metadata' => 'nullable|array',
+            ]);
 
-            // 2.1. Verificar credenciales antes de crear el registro
+            if ($validator->fails()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $validator->errors()
+                ], 422);
+            }
+
+            // 2. Idempotencia OPCIONAL: solo si el cliente envía el header Idempotency-Key.
+            //    (No se bloquea por contenido: un mismo correo puede reenviarse legítimamente.)
+            if ($idempotencyKey = $request->header('Idempotency-Key')) {
+                $cacheKeyIdempotencia = "email:idem:{$user->id}:" . hash('sha256', $idempotencyKey);
+
+                if (!Cache::add($cacheKeyIdempotencia, true, now()->addHours(24))) {
+                    $cacheKeyIdempotencia = null;
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Esta solicitud ya fue recibida (Idempotency-Key repetida).',
+                        'duplicate' => true
+                    ], 409);
+                }
+            }
+
+            // 3. Credenciales (solo informativo para la respuesta)
             $credencialUsuario = CredencialEnvio::porUsuario($user->id)
                 ->porTipo(CredencialEnvio::TIPO_EMAIL)
                 ->activas()
                 ->predeterminadas()
                 ->first();
 
-            $usaCredencialesPropias = !is_null($credencialUsuario);
-
-            // 2.2. Crear el registro BASE en la tabla envios_email (Usamos valores seguros/placeholders)
-            // Esto asegura que siempre tendremos un registro del intento.
+            // 4. Crear el registro
             $envioEmail = EnvioEmail::create([
                 'user_id' => $user->id,
-                // Usamos el operador coalescente para evitar fallos de DB si los campos requeridos faltan
-                'email' => $request->email ?? 'FALLO_VALIDACION',
+                'email' => $request->email,
                 'contexto' => $request->metadata['contexto'] ?? $request->aplicacion ?? 'email.api',
                 'status' => EnvioEmail::STATUS_EN_COLA,
                 'filter_metadata' => $request->filter_metadata ?? [],
-                'campos_adicionales' => null,
-                // 'campos_adicionales' => [
-                //     'asunto' => $request->asunto ?? 'FALLO_VALIDACION',
-                //     'aplicacion' => $request->aplicacion ?? 'api',
-                //     'metadata' => $request->metadata ?? [],
-                //     'usa_credenciales_propias' => $usaCredencialesPropias,
-                //     'credencial_id' => $credencialUsuario?->id,
-                //     'html_preview' => substr($request->html ?? '', 0, 500) . '...', // Truncamos el HTML para el log
-                //     'archivos' => $request->archivos ?? [],
-                //     'raw_request' => $request->all(), // Guardamos el payload completo
-                // ]
             ]);
 
-            // 2.3. Evaluación de la Validación
-            if ($validator->fails()) {
-                // Si la validación FALLA, registramos el fallo en el registro creado y terminamos.
-                
-                $errorMessages = $validator->errors()->all();
-                $fullErrorMessage = implode('; ', $errorMessages);
-
-                // Actualizar el estado del registro recién creado
-                $envioEmail->update(['status' => EnvioEmail::STATUS_FALLIDO]);
-                
-                // Crear un detalle de fallo inmediato
-                EnvioEmailDetalle::create([
-                    'id_email' => $envioEmail->id, // Asumo que la columna de enlace es 'id_email'
-                    'email' => $request->email ?? 'validation_error',
-                    'event' => 'Error API (Validación)',
-                    'response' => json_encode(['errors' => $errorMessages]),
-                    'error_message' => 'Fallo de validación en la solicitud: ' . $fullErrorMessage,
-                    'timestamp' => now(),
-                    // 'campos_adicionales' => json_encode(['request_data' => $request->all()]),
-                ]);
-                
-                // Devolver la respuesta de error de validación (422)
-                return response()->json([
-                    "success" => false,
-                    "message" => $validator->errors()
-                ], 422);
-            }
-            
-            // --- 3. Despacho (Si la Validación es Exitosa) ---
-            
-            // 2. Enviar el email mediante un job (Solo si pasa la validación)
+            // 5. Despachar
             SendSingleEmail::dispatch(
                 $request->aplicacion,
                 $request->email,
                 $request->asunto,
                 $request->from_name ?? 'Portafolio ERP',
                 $request->html,
-                $request->archivos ?? [],
-                $request->metadata ?? [],
                 $envioEmail->id,
-                $user->id
+                $user->id,
+                $request->archivos ?? [],
+                $request->metadata ?? []
             )->onQueue('email');
-            
-            // --- 4. Respuesta de Éxito ---
 
+            // 6. Respuesta
             $configEmail = ConfiguracionEnvio::porTipo(ConfiguracionEnvio::TIPO_EMAIL)->first();
 
             return response()->json([
@@ -128,7 +103,7 @@ class EmailController extends Controller
                 'message' => 'Email encolado para envío',
                 'envio_id' => $envioEmail->id,
                 'status' => EnvioEmail::STATUS_EN_COLA,
-                'credenciales_usadas' => $usaCredencialesPropias ? 'propias' : 'sistema',
+                'credenciales_usadas' => $credencialUsuario ? 'propias' : 'sistema',
                 'limites' => $configEmail ? [
                     'por_minuto' => $configEmail->limite_por_minuto,
                     'por_hora' => $configEmail->limite_por_hora,
@@ -136,345 +111,380 @@ class EmailController extends Controller
                 ] : null
             ], 202);
 
-        } catch (\Exception $e) {
-            
-            // --- 5. Manejo de Fallos Imprevistos (Fallo de DB, u otro error fatal) ---
-
-            $errorMessage = "Error al intentar crear el envío o despachar el Job: " . $e->getMessage();
+        } catch (\Throwable $e) {
+            // OJO: no se loguea $request->all() (incluye HTML y adjuntos en base64)
             Log::error('EmailController@send: Error fatal', [
-                'error' => $errorMessage,
-                'request' => $request->all(),
+                'error' => $e->getMessage(),
+                'line' => $e->getLine(),
+                'user_id' => $user->id ?? null,
             ]);
 
-            // Si el registro se creó antes del fallo (protección)
+            if ($cacheKeyIdempotencia) {
+                Cache::forget($cacheKeyIdempotencia);
+            }
+
             if ($envioEmail) {
-                 // Actualizar el estado a FALLIDO
-                $envioEmail->update(['status' => EnvioEmail::STATUS_FALLIDO]);
-                
-                // Crear un detalle de fallo
-                EnvioEmailDetalle::create([
-                    'id_email' => $envioEmail->id,
-                    'email' => $request->email ?? 'fatal_error',
-                    'event' => 'Error API (Fatal)',
-                    'response' => json_encode(['error_interno' => $errorMessage]),
-                    'error_message' => 'Fallo interno. El envío no pudo ser procesado.',
-                    'timestamp' => now(),
-                    'campos_adicionales' => json_encode([
-                        'exception_class' => get_class($e),
-                        'line' => $e->getLine(),
-                        'request_data' => $request->all(),
-                    ]),
-                ]);
+                try {
+                    $envioEmail->update(['status' => EnvioEmail::STATUS_FALLIDO]);
+
+                    EnvioEmailDetalle::create([
+                        'id_email' => $envioEmail->id,
+                        'email' => $request->email ?? 'fatal_error',
+                        'event' => 'Error API (Fatal)',
+                        'response' => json_encode(['error_interno' => $e->getMessage()]),
+                        'error_message' => 'Fallo interno. El envío no pudo ser procesado.',
+                        'timestamp' => now(),
+                    ]);
+                } catch (\Throwable $inner) {
+                    Log::error('No se pudo registrar el detalle del error', ['error' => $inner->getMessage()]);
+                }
             }
 
             return response()->json([
-                "success" => false,
-                "message" => "Fallo interno del servidor. Contacte a soporte: " . $e->getMessage()
+                'success' => false,
+                'message' => 'Fallo interno del servidor.'
             ], 500);
         }
     }
 
     public function list(Request $request)
     {
-        // Parámetros DataTables
-        $draw = $request->input('draw');
-        $start = (int) $request->input('start', 0);
-        $length = (int) $request->input('length', 20);
-        $searchValue = $request->input('search.value');
+        try {
+            $draw = $request->input('draw');
+            $start = max((int) $request->input('start', 0), 0);
+            $length = min(max((int) $request->input('length', 20), 1), 100); // tope de 100
+            $searchValue = $request->input('search.value');
 
-        $columnIndex = $request->input('order.0.column', 0);
-        $columnName = $request->input("columns.$columnIndex.data", 'created_at');
-        $columnSortOrder = $request->input('order.0.dir', 'desc');
+            $columnIndex = $request->input('order.0.column', 0);
+            $columnName = $request->input("columns.$columnIndex.data", 'created_at');
+            $columnSortOrder = strtolower($request->input('order.0.dir', 'desc')) === 'asc' ? 'asc' : 'desc';
 
-        $userId = $request->user()->id;
+            $userId = $request->user()->id;
 
-        // Consulta base
-        $query = EnvioEmail::with('detalles')
-            ->select([
-                'id',
-                'user_id',
-                'message_id',
-                'email',
-                'contexto',
-                'status',
-                'filter_metadata',
-                DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
-                DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion"),
-            ])
-            ->where('user_id', $userId);
+            // Total sin filtros
+            $totalRecords = EnvioEmail::where('user_id', $userId)->count();
 
-        // Total sin filtros
-        $totalRecords = (clone $query)->count();
+            // Consulta base
+            $query = EnvioEmail::with('detalles')
+                ->select([
+                    'id',
+                    'user_id',
+                    'message_id',
+                    'email',
+                    'contexto',
+                    'status',
+                    'filter_metadata',
+                    DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
+                    DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion"),
+                ])
+                ->where('user_id', $userId);
 
-        // Parámetros ignorados
-        $ignoredParams = [
-            'draw',
-            'start',
-            'length',
-            'search',
-            'order',
-            'columns',
-            '_',
-            'fecha_desde',
-            'fecha_hasta',
-            'estado',
-            'email'
-        ];
-
-        // Filtros normales
-        if ($request->filled('fecha_desde')) {
-            $query->where('created_at', '>=', $request->fecha_desde . ' 00:00:00');
-        }
-
-        if ($request->filled('fecha_hasta')) {
-            $query->where('created_at', '<=', $request->fecha_hasta . ' 23:59:59');
-        }
-
-        if ($request->filled('email')) {
-            $query->where('email', 'like', '%' . $request->email . '%');
-        }
-
-        if ($request->filled('estado')) {
-            $query->where('status', $request->estado);
-        }
-
-        // Filtros dinámicos
-        foreach ($request->query() as $key => $value) {
-
-            if (in_array($key, $ignoredParams) || $value === '' || $value === null) {
-                continue;
+            // Filtros fijos
+            if ($request->filled('fecha_desde')) {
+                $query->where('created_at', '>=', $request->fecha_desde . ' 00:00:00');
+            }
+            if ($request->filled('fecha_hasta')) {
+                $query->where('created_at', '<=', $request->fecha_hasta . ' 23:59:59');
+            }
+            if ($request->filled('email')) {
+                $query->where('email', 'like', '%' . $request->email . '%');
+            }
+            if ($request->filled('estado')) {
+                $query->where('status', $request->estado);
             }
 
-            if (Schema::hasColumn('envios_email', $key)) {
-                $query->where($key, $value);
+            // Filtros dinámicos
+            $ignorados = [
+                'draw', 'start', 'length', 'search', 'order', 'columns', '_',
+                'fecha_desde', 'fecha_hasta', 'estado', 'email',
+            ];
+
+            foreach ($request->query() as $key => $value) {
+                if (in_array($key, $ignorados, true) || $value === '' || $value === null || is_array($value)) {
+                    continue;
+                }
+
+                // Columna real (lista blanca fija)
+                if (in_array($key, self::FILTRABLES, true)) {
+                    $query->where($key, $value);
+                    continue;
+                }
+
+                // Filtro JSON: solo claves alfanuméricas seguras
+                if (preg_match('/^[A-Za-z0-9_]+$/', $key)) {
+                    $query->where(function ($q) use ($key, $value) {
+                        $q->whereJsonContains("filter_metadata->{$key}", (int) $value)
+                          ->orWhereJsonContains("filter_metadata->{$key}", (string) $value);
+                    });
+                }
+            }
+
+            // Búsqueda global
+            if (!empty($searchValue)) {
+                $query->where(function ($q) use ($searchValue) {
+                    $q->where('email', 'like', "%{$searchValue}%")
+                      ->orWhere('status', 'like', "%{$searchValue}%")
+                      ->orWhere('message_id', 'like', "%{$searchValue}%");
+                });
+            }
+
+            $totalRecordwithFilter = (clone $query)->count();
+
+            if (in_array($columnName, ['id', 'email', 'status', 'message_id', 'created_at', 'updated_at'], true)) {
+                $query->orderBy($columnName, $columnSortOrder);
             } else {
-                $query->whereJsonContains("filter_metadata->{$key}", $value);
+                $query->orderBy('created_at', 'desc');
             }
+
+            $records = $query->skip($start)->take($length)->get();
+
+            return response()->json([
+                'success' => true,
+                'draw' => intval($draw),
+                'iTotalRecords' => $totalRecords,
+                'iTotalDisplayRecords' => $totalRecordwithFilter,
+                'data' => $records,
+                'message' => 'Envíos de Email cargados con éxito.',
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('EmailController@list', ['error' => $e->getMessage()]);
+            return response()->json([
+                'success' => false,
+                'data' => [],
+                'message' => 'Ocurrió un error al procesar la solicitud.'
+            ], 500);
         }
-
-        // Búsqueda global
-        if (!empty($searchValue)) {
-            $query->where(function ($q) use ($searchValue) {
-                $q->where('email', 'like', "%{$searchValue}%")
-                ->orWhere('status', 'like', "%{$searchValue}%")
-                ->orWhere('message_id', 'like', "%{$searchValue}%");
-            });
-        }
-
-        // Total filtrado
-        $totalRecordwithFilter = (clone $query)->count();
-
-        // Columnas permitidas para ordenar
-        $validSortColumns = [
-            'id',
-            'email',
-            'status',
-            'message_id',
-            'created_at',
-            'updated_at'
-        ];
-
-        if (in_array($columnName, $validSortColumns)) {
-            $query->orderBy($columnName, $columnSortOrder);
-        } else {
-            $query->orderBy('created_at', 'desc');
-        }
-
-        // Registros
-        $records = $query
-            ->skip($start)
-            ->take($length)
-            ->get();
-
-        return response()->json([
-            'success' => true,
-            'draw' => intval($draw),
-            'iTotalRecords' => $totalRecords,
-            'iTotalDisplayRecords' => $totalRecordwithFilter,
-            'data' => $records,
-            'message' => 'Envíos de Email cargados con éxito.',
-        ]);
     }
 
     public function detail(Request $request)
     {
         try {
-            // 1. Extracción de Parámetros DataTables
             $draw = $request->get('draw');
-            $start = $request->get("start");
-            // Se usa $length para la paginación, si no está definido, usamos un valor sensato.
-            $length = $request->get("length", 20); 
-            
-            // ID del envío principal (parámetro esencial para este método)
-            $emailId = $request->get('id'); 
-            
-            // Parámetros de ordenamiento
-            $columnIndex_arr = $request->get('order');
-            $columnName_arr = $request->get('columns');
-            $order_arr = $request->get('order');
-            
-            // Determinación de la columna y el orden para la consulta
-            $columnIndex = $columnIndex_arr[0]['column'] ?? 0; 
-            $columnName = $columnName_arr[$columnIndex]['data'] ?? 'id'; 
-            $columnSortOrder = $order_arr[0]['dir'] ?? 'desc'; 
+            $start = max((int) $request->get('start', 0), 0);
+            $length = min(max((int) $request->get('length', 20), 1), 100);
+            $emailId = $request->get('id');
+
+            $order = $request->get('order');
+            $columns = $request->get('columns');
+            $columnIndex = $order[0]['column'] ?? 0;
+            $columnName = $columns[$columnIndex]['data'] ?? 'id';
+            $columnSortOrder = strtolower($order[0]['dir'] ?? 'desc') === 'asc' ? 'asc' : 'desc';
 
             if (!$emailId) {
-                 return response()->json([
+                return response()->json([
                     'success' => false,
                     'message' => 'El parámetro "id" del envío es obligatorio.',
                 ], 400);
             }
 
-            // 2. Consulta Base y Filtro de Seguridad
-            $query = EnvioEmailDetalle::with('email')
-                // 2.1. Filtro por el ID del envío principal
-                ->where('id_email', $emailId);
+            // SEGURIDAD: el envío debe pertenecer al usuario autenticado
+            $envio = EnvioEmail::where('id', $emailId)
+                ->where('user_id', $request->user()->id)
+                ->first();
 
-            // 3. Total de registros filtrados (antes de la paginación)
-            $totalRecordwithFilter = $query->count();
-            // Para el detalle, el total de registros es igual al total filtrado.
-            $totalRecords = $totalRecordwithFilter; 
-            
-            // 4. Ordenamiento Dinámico
-            // Define las columnas válidas para ordenar en la tabla EnvioEmailDetalle
-            $validSortColumns = ['id', 'created_at', 'updated_at', 'status_evento']; 
-            
-            if (in_array($columnName, $validSortColumns)) {
-                $query->orderBy($columnName, $columnSortOrder);
-            } else {
-                // Por defecto, ordena por la columna de creación de forma descendente.
-                $query->orderBy('created_at', 'DESC'); 
+            if (!$envio) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Envío no encontrado.',
+                ], 404);
             }
 
-            // 5. Selección de Columnas (incluyendo formato de fechas)
-            $query->select(
-                '*',
-                // Usamos la función de DB para formatear fechas
-                DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
-                DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion")
-            );
+            $query = EnvioEmailDetalle::where('id_email', $envio->id);
 
-            // 6. Paginación y Obtención de datos
-            $records = $query->skip($start)
+            $totalRecordwithFilter = $query->count();
+            $totalRecords = $totalRecordwithFilter;
+
+            if (in_array($columnName, ['id', 'created_at', 'updated_at', 'event'], true)) {
+                $query->orderBy($columnName, $columnSortOrder);
+            } else {
+                $query->orderBy('created_at', 'DESC');
+            }
+
+            $records = $query->select(
+                    '*',
+                    DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
+                    DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion")
+                )
+                ->skip($start)
                 ->take($length)
                 ->get();
-            
-            // 7. Respuesta JSON
+
             return response()->json([
                 'success' => true,
                 'draw' => intval($draw),
-                'iTotalRecords' => $totalRecords, 
-                'iTotalDisplayRecords' => $totalRecordwithFilter, 
-                'data' => $records, 
+                'iTotalRecords' => $totalRecords,
+                'iTotalDisplayRecords' => $totalRecordwithFilter,
+                'data' => $records,
                 'message' => 'Emails detalle generado con éxito!'
             ]);
 
-        } catch (Exception $e) {
-
+        } catch (\Throwable $e) {
+            Log::error('EmailController@detail', ['error' => $e->getMessage()]);
             return response()->json([
-                "success" => false,
+                'success' => false,
                 'data' => [],
-                "message" => "Ocurrió un error al procesar la solicitud: " . $e->getMessage()
+                'message' => 'Ocurrió un error al procesar la solicitud.'
             ], 500);
         }
     }
 
     public function webHook(Request $request)
     {
-        $events = json_decode($request->getContent(), true) ?? [];
-        
+        // 1. Validar firma de SendGrid (sobre el cuerpo crudo)
+        $rawBody = $request->getContent();
+
+        if (!$this->firmaSendGridValida($request, $rawBody)) {
+            Log::warning('Webhook Email: firma inválida o no configurada');
+            return response()->json(['status' => 'forbidden'], 403);
+        }
+
+        $events = json_decode($rawBody, true);
+
+        if (!is_array($events)) {
+            return response()->json(['status' => 'invalid payload'], 400);
+        }
+
         foreach ($events as $event) {
             try {
-                // 1. Extracción y limpieza de datos del evento
+                if (!is_array($event)) {
+                    continue;
+                }
+
                 $sgMessageId = $event['sg_message_id'] ?? null;
-                $sgEventId = $event['sg_event_id'] ?? null;
                 $smtpId = $event['smtp-id'] ?? null;
-                // El smtp-id puede venir con <>
-                $smtpId = $smtpId ? trim($smtpId, '<>') : null; 
+                $smtpId = $smtpId ? trim($smtpId, '<>') : null;
                 $eventType = $event['event'] ?? null;
                 $email = $event['email'] ?? null;
                 $timestamp = $event['timestamp'] ?? null;
 
+                // 2. ID de rastreo (parte corta del sg_message_id)
                 $trackingId = null;
-
-                // 2. Determinar el ID de rastreo (usando la lógica para separar el ID corto/largo)
-                if ($sgMessageId && str_contains($sgMessageId, '.')) {
-                    // Si el message_id es un formato largo, tomamos la primera parte (el ID corto)
-                    $trackingId = explode('.', $sgMessageId)[0];
-                } elseif ($sgMessageId) {
-                    // Si es un ID corto o simple
-                    $trackingId = $sgMessageId;
-                }
-                // Si no se encuentra message_id, usar smtp-id (sin el @dominio) como fallback.
-                elseif ($smtpId && !str_contains($smtpId, '@')) {
+                if ($sgMessageId) {
+                    $trackingId = str_contains($sgMessageId, '.') ? explode('.', $sgMessageId)[0] : $sgMessageId;
+                } elseif ($smtpId && !str_contains($smtpId, '@')) {
                     $trackingId = $smtpId;
                 }
 
-                // 3. Buscar el registro de EnvioEmail
+                // 3. Buscar el envío (siempre acotado al email del evento cuando existe)
                 $envio = null;
 
                 if ($trackingId) {
-                    $envio = EnvioEmail::where('message_id', 'LIKE', $trackingId . '%')
-                        ->orWhere('message_id', $trackingId)
-                        ->first();
+                    $envio = EnvioEmail::where('message_id', 'LIKE', $trackingId . '%')->first();
+                }
+
+                // Fallback por smtp-id. Se protege contra null: where('col', null) coincidiría con TODOS los NULL
+                if (!$envio && $smtpId) {
+                    $envio = EnvioEmail::where('message_id', $smtpId)->first();
                 }
 
                 if (!$envio) {
-                    $envio = EnvioEmail::where('message_id', $smtpId)->first();
-                }
-                
-                // 4. Si se encuentra el registro, actualizar estado y registrar detalle
-                if ($envio) {
-                    $newStatus = null;
-
-                    // Mapeo de eventos de SendGrid a constantes del modelo EnvioEmail
-                    if ($eventType === "delivered") {
-                        // El correo fue entregado al servidor del destinatario
-                        $newStatus = EnvioEmail::STATUS_ENTREGADO;
-                    } elseif ($eventType === "open") {
-                        // El destinatario abrió el correo
-                        $newStatus = EnvioEmail::STATUS_LEIDO;
-                    } elseif (in_array($eventType, ["bounce", "dropped", "spamreport", "blocked"])) {
-                        // El correo rebotó, fue eliminado o reportado como spam (falla final)
-                        $newStatus = EnvioEmail::STATUS_FALLIDO;
-                    } elseif ($eventType === "processed"){
-                        $newStatus = EnvioEmail::STATUS_ENTREGADO;
-                    } elseif ($eventType === "deferred") {
-                        $newStatus = EnvioEmail::STATUS_DIFERIDO;
-                    }
-
-                    if ($newStatus) {
-                        $envio->status = $newStatus;
-                        $envio->message_id = $sgMessageId; 
-                        $envio->save();
-                    }
-                    
-                    // Registrar el detalle del evento
-                    EnvioEmailDetalle::create([
-                        'id_email' => $envio->id,
-                        'email' => $email,
+                    Log::warning('Webhook Email: no se encontró correo relacionado', [
+                        'tracking_id' => $trackingId,
                         'event' => $eventType,
-                        'message_id' => $trackingId,
-                        'timestamp' => $timestamp,
-                        // 'campos_adicionales' => $event,
                     ]);
-
-                } else {
-                    Log::warning('Webhook: No se encontro correo relacionado en EnvioEmail.', [
-                        'message_id_buscado' => $trackingId,
-                        'message_id_full' => $sgMessageId,
-                        'event' => $event,
-                    ]);
+                    continue;
                 }
+
+                // 4. Mapeo de eventos a estados
+                $newStatus = match ($eventType) {
+                    'processed' => EnvioEmail::STATUS_ENVIADO,
+                    'deferred' => EnvioEmail::STATUS_DIFERIDO,
+                    'delivered' => EnvioEmail::STATUS_ENTREGADO,
+                    'open' => EnvioEmail::STATUS_LEIDO,
+                    'bounce', 'dropped', 'spamreport', 'blocked' => EnvioEmail::STATUS_FALLIDO,
+                    default => null, // click, unsubscribe, etc.: solo se registra el detalle
+                };
+
+                // 5. Actualizar el padre solo si el estado avanza
+                $cambios = [];
+                if ($newStatus && $this->debeActualizarEstado($envio->status, $newStatus)) {
+                    $cambios['status'] = $newStatus;
+                }
+                if ($sgMessageId && $envio->message_id !== $sgMessageId) {
+                    $cambios['message_id'] = $sgMessageId;
+                }
+                if ($cambios) {
+                    $envio->update($cambios);
+                }
+
+                // 6. Detalle del evento
+                EnvioEmailDetalle::create([
+                    'id_email' => $envio->id,
+                    'email' => $email,
+                    'event' => $eventType,
+                    'message_id' => $trackingId,
+                    'response' => json_encode($event),
+                    'timestamp' => $timestamp,
+                ]);
 
             } catch (\Throwable $e) {
-                Log::error('Error al procesar un evento del Webhook', [
+                Log::error('Error al procesar un evento del Webhook de Email', [
                     'error' => $e->getMessage(),
-                    'event_data' => $event ?? 'N/A'
                 ]);
             }
         }
 
+        // Siempre 200: si respondemos error, SendGrid reenvía todo el lote y duplicaría detalles
         return response()->json(['status' => 'ok']);
+    }
+
+    /**
+     * Los estados solo avanzan. "fallido" siempre aplica (un rebote puede llegar tras "delivered")
+     * y una vez fallido no se revierte.
+     */
+    private function debeActualizarEstado(?string $actual, string $nuevo): bool
+    {
+        if ($actual === $nuevo) {
+            return false;
+        }
+
+        if ($nuevo === EnvioEmail::STATUS_FALLIDO) {
+            return true;
+        }
+
+        if ($actual === EnvioEmail::STATUS_FALLIDO) {
+            return false;
+        }
+
+        $rangos = [
+            EnvioEmail::STATUS_EN_COLA => 0,
+            EnvioEmail::STATUS_ENVIADO => 1,
+            EnvioEmail::STATUS_DIFERIDO => 1,
+            EnvioEmail::STATUS_ENTREGADO => 2,
+            EnvioEmail::STATUS_LEIDO => 3,
+        ];
+
+        return ($rangos[$nuevo] ?? -1) >= ($rangos[$actual] ?? -1);
+    }
+
+    /**
+     * Valida la firma ECDSA del Signed Event Webhook de SendGrid.
+     * Requiere services.sendgrid.webhook_public_key (clave pública en base64 desde SendGrid).
+     * Se puede desactivar en local con services.sendgrid.validate_webhook = false.
+     */
+    private function firmaSendGridValida(Request $request, string $rawBody): bool
+    {
+        if (!config('services.sendgrid.validate_webhook', true)) {
+            return true;
+        }
+
+        $publicKey = config('services.sendgrid.webhook_public_key');
+        $firma = $request->header('X-Twilio-Email-Event-Webhook-Signature');
+        $timestamp = $request->header('X-Twilio-Email-Event-Webhook-Timestamp');
+
+        if (!$publicKey || !$firma || !$timestamp) {
+            return false;
+        }
+
+        $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split($publicKey, 64, "\n") . "-----END PUBLIC KEY-----\n";
+
+        $resultado = openssl_verify(
+            $timestamp . $rawBody,
+            base64_decode($firma),
+            $pem,
+            OPENSSL_ALGO_SHA256
+        );
+
+        return $resultado === 1;
     }
 }

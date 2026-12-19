@@ -29,8 +29,8 @@ Route::controller(EmailController::class)->group(function () {
 });
 //AUTH 
 Route::controller(AuthController::class)->group(function () {
-    Route::post('login', 'login');
-    Route::post('register', 'register');
+    Route::post('login', 'login')->middleware('throttle:login');
+    Route::post('register', 'register')->middleware('clave.registro');
 });
 
 //WITH TOKEN

@@ -16,6 +16,14 @@ trait CreatesApplication
 
         $app->make(Kernel::class)->bootstrap();
 
+        // Las pruebas borran las tablas: si la configuración apunta a otra base (p. ej. producción), no se ejecutan
+        foreach (['clientes', 'eco'] as $conexion) {
+            $bd = $app['config']["database.connections.{$conexion}"];
+            if (!empty($bd['url']) || $bd['host'] !== '127.0.0.1' || $bd['database'] !== 'eco_pruebas') {
+                throw new \RuntimeException("Pruebas detenidas: la conexión {$conexion} no apunta a la base local eco_pruebas.");
+            }
+        }
+
         return $app;
     }
 }

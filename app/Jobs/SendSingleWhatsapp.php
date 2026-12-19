@@ -11,7 +11,6 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use App\Helpers\WhatsApp\SendTwilioWhatsApp;
-use Illuminate\Queue\Middleware\RateLimited;
 //MODELS
 use App\Models\CredencialEnvio;
 use App\Models\Sistema\EnvioWhatsapp;
@@ -22,9 +21,12 @@ class SendSingleWhatsapp implements ShouldQueue
 {
     use Batchable, Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public $tries = 20;
+    // Sin límite de intentos: los release() por rate limit NO deben matar el job.
+    // El límite real lo ponen retryUntil() (tiempo) y maxExceptions (errores reales).
+    public $tries = 0;
     public $timeout = 300;
     public $maxExceptions = 3;
+    public $backoff = [30, 60, 120];
 
     public function __construct(
         public string $to,
@@ -32,32 +34,46 @@ class SendSingleWhatsapp implements ShouldQueue
         public array $parameters,
         public ?string $mediaUrl,
         public int $envioWhatsappId,
-        public ?int $userId = null // Nuevo parámetro
+        public ?int $userId = null
     ) {}
 
-    public function middleware()
+    public function retryUntil()
     {
-        return [
-            new RateLimited('whatsapp'),
-        ];
+        return now()->addHours(6);
     }
+
+    // Se eliminó el middleware RateLimited('whatsapp'): ya existe RateLimitingHelper
+    // (con límites desde BD). Dos capas hacían rebotar el job innecesariamente.
 
     public function handle()
     {
-        // 1: Obtener la configuración del límite
+        // 0. Registro del envío
+        $envioWhatsapp = EnvioWhatsapp::find($this->envioWhatsappId);
+        if (!$envioWhatsapp) {
+            Log::error('EnvioWhatsapp no encontrado', ['id' => $this->envioWhatsappId]);
+            return;
+        }
+
+        // Idempotencia: si ya se envió, no reenviar (protege contra reintentos duplicados)
+        if (in_array($envioWhatsapp->status, ['enviado', 'entregado', 'abierto'])) {
+            return;
+        }
+
+        // 1. Configuración de límites
         $config = ConfiguracionEnvio::porTipo(ConfiguracionEnvio::TIPO_WHATSAPP)
             ->activo()
             ->first();
 
         if (!$config) {
-            Log::warning('Configuración de WhatsApp no encontrada o inactiva. Deteniendo Job.', [
+            Log::warning('Configuración de WhatsApp no encontrada o inactiva. Reintentando en 5 min.', [
                 'envio_id' => $this->envioWhatsappId
             ]);
+            $this->release(300);
             return;
         }
 
         try {
-            // 1. Verificar rate limiting GLOBAL para WhatsApp
+            // 2. Rate limiting global
             if (!RateLimitingHelper::puedeEnviar(
                 'whatsapp',
                 $config->limite_por_minuto,
@@ -68,95 +84,92 @@ class SendSingleWhatsapp implements ShouldQueue
                 return;
             }
 
-            // 2. Obtener el registro
-            $envioWhatsapp = EnvioWhatsapp::find($this->envioWhatsappId);
-            if (!$envioWhatsapp) {
-                Log::error('EnvioWhatsapp no encontrado', [
-                    'id' => $this->envioWhatsappId
-                ]);
-                return;
-            }
-
-            // 3. Registrar el envío
+            // 3. Registrar el envío en el contador
             RateLimitingHelper::registrarEnvio('whatsapp');
 
-            // 4. Obtener credenciales (del usuario o null para usar sistema)
-            $credenciales = $this->obtenerCredenciales();
-            // 5. Enviar WhatsApp (con o sin credenciales)
+            // 4. Enviar
             $whatsapp = new SendTwilioWhatsApp(
                 $this->contentSid,
                 $this->to,
                 $this->parameters,
                 $this->mediaUrl,
-                $credenciales // null o array con credenciales
+                $this->obtenerCredenciales()
             );
 
             $result = $whatsapp->send();
 
-            // 6. Actualizar el registro
-            if ($result->status == 200 && isset($result->response->sid)) {
+            $httpStatus = (int) ($result->status ?? 0);
+            $sid = $result->response->sid ?? null;
+
+            // 5a. Éxito (Twilio devuelve 201 al crear; se acepta 200 y 201)
+            if (in_array($httpStatus, [200, 201]) && $sid) {
+                // Guardar message_id YA, para que el webhook pueda encontrarlo
+                $envioWhatsapp->message_id = $sid;
+                $envioWhatsapp->plantilla_id = $this->contentSid;
                 $envioWhatsapp->status = 'enviado';
-                // Registrar detalle exitoso
+                $envioWhatsapp->save();
+
                 EnvioWhatsappDetalle::create([
                     'id_whatsapp' => $envioWhatsapp->id,
                     'phone' => $envioWhatsapp->phone,
                     'event' => 'enviado',
-                    'message_id' => $result->response->sid,
+                    'message_id' => $sid,
                     'response' => json_encode($result->response),
                     'timestamp' => now()->timestamp,
                 ]);
-            } else {
-                $envioWhatsapp->status = 'fallido';
-                // Registrar detalle de error
-                EnvioWhatsappDetalle::create([
-                    'id_whatsapp' => $envioWhatsapp->id,
-                    'phone' => $envioWhatsapp->phone,
-                    'event' => 'fallido',
-                    'message_id' => $result->response->sid ?? null,
-                    'response' => json_encode($result),
-                    'timestamp' => now()->timestamp,
-                ]);
+                return;
             }
 
-            $envioWhatsapp->message_id = $result->response->sid ?? null;
+            // 5b. Error temporal (sin respuesta, 429 o 5xx): lanzar excepción para reintentar con backoff
+            if ($httpStatus === 0 || $httpStatus === 429 || $httpStatus >= 500) {
+                throw new \RuntimeException("Error temporal del proveedor (HTTP {$httpStatus})");
+            }
+
+            // 5c. Error definitivo (4xx: número inválido, plantilla mala, etc.): no reintentar
+            $envioWhatsapp->status = 'fallido';
             $envioWhatsapp->plantilla_id = $this->contentSid;
+            $envioWhatsapp->message_id = $sid;
             $envioWhatsapp->save();
 
+            EnvioWhatsappDetalle::create([
+                'id_whatsapp' => $envioWhatsapp->id,
+                'phone' => $envioWhatsapp->phone,
+                'event' => 'fallido',
+                'message_id' => $sid,
+                'response' => json_encode($result),
+                'timestamp' => now()->timestamp,
+            ]);
+
         } catch (\Throwable $exception) {
-            Log::error('SendSingleWhatsapp falló', [
+            // Solo log y relanzar: el estado "fallido" se marca en failed() cuando ya no hay más reintentos
+            Log::error('SendSingleWhatsapp excepción (se reintentará si quedan intentos)', [
                 'whatsapp' => $this->to,
                 'envio_id' => $this->envioWhatsappId,
                 'error' => $exception->getMessage(),
             ]);
-            
-            $this->registrarError($exception);
             throw $exception;
         }
     }
 
     /**
-     * Obtener credenciales del usuario o retornar null para usar sistema
+     * Credenciales del usuario o null para usar las del sistema
      */
     private function obtenerCredenciales(): ?array
     {
-        // Si no hay userId, usar credenciales del sistema
         if (!$this->userId) {
             return null;
         }
 
-        // Buscar credenciales del usuario
         $credencial = CredencialEnvio::porUsuario($this->userId)
             ->porTipo(CredencialEnvio::TIPO_WHATSAPP)
             ->activas()
             ->predeterminadas()
             ->first();
 
-        // Si no tiene credenciales, usar del sistema
         if (!$credencial) {
             return null;
         }
 
-        // Obtener credenciales desencriptadas
         $creds = $credencial->credenciales_desencriptadas;
 
         return [
@@ -169,24 +182,27 @@ class SendSingleWhatsapp implements ShouldQueue
     private function registrarError(\Throwable $exception): void
     {
         $envioWhatsapp = EnvioWhatsapp::find($this->envioWhatsappId);
-        
-        if ($envioWhatsapp) {
-            // Crear el registro de detalle del error
-            EnvioWhatsappDetalle::create([
-                'id_whatsapp' => $envioWhatsapp->id,
-                'phone' => $envioWhatsapp->phone,
-                'event' => 'JOB_FAILURE',
-                'error_code' => $exception->getCode(),
-                'error_message' => $exception->getMessage(),
-                'response' => json_encode([
-                    'file' => $exception->getFile(),
-                    'line' => $exception->getLine(),
-                    'trace' => $exception->getTraceAsString(),
-                ]),
-                'timestamp' => now()->timestamp,
-            ]);
-            
-            // Marcar el envío principal como fallido
+
+        if (!$envioWhatsapp) {
+            return;
+        }
+
+        EnvioWhatsappDetalle::create([
+            'id_whatsapp' => $envioWhatsapp->id,
+            'phone' => $envioWhatsapp->phone,
+            'event' => 'JOB_FAILURE',
+            'error_code' => $exception->getCode(),
+            'error_message' => $exception->getMessage(),
+            'response' => json_encode([
+                'file' => $exception->getFile(),
+                'line' => $exception->getLine(),
+                'trace' => $exception->getTraceAsString(),
+            ]),
+            'timestamp' => now()->timestamp,
+        ]);
+
+        // No pisar un envío que ya salió
+        if (!in_array($envioWhatsapp->status, ['enviado', 'entregado', 'abierto'])) {
             $envioWhatsapp->status = EnvioWhatsapp::STATUS_FALLIDO;
             $envioWhatsapp->save();
         }
@@ -199,7 +215,7 @@ class SendSingleWhatsapp implements ShouldQueue
             'envio_id' => $this->envioWhatsappId,
             'error' => $exception->getMessage(),
         ]);
-        
+
         $this->registrarError($exception);
     }
 }

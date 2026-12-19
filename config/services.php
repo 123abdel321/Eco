@@ -38,4 +38,9 @@ return [
         'sms_from' => env('TWILIO_SMS_FROM'),
     ],
 
+    // Clave que deben enviar Portafolio ERP y Máximo PH para crear cuentas
+    'registro' => [
+        'clave' => env('REGISTRO_CLAVE'),
+    ],
+
 ];

@@ -2,17 +2,16 @@
 
 namespace App\Http\Controllers\Api;
 
-use DB;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use App\Http\Controllers\Controller;
 //JOBS
 use App\Jobs\SendSingleWhatsapp;
 //MODELS
-use App\Models\User;
 use App\Models\CredencialEnvio;
 use App\Models\WhatsappTemplate;
 use App\Models\Sistema\EnvioWhatsapp;
@@ -21,138 +20,119 @@ use App\Models\Sistema\EnvioWhatsappDetalle;
 
 class WhatsappController extends Controller
 {
+    // Columnas reales por las que se permite filtrar en list()
+    private const FILTRABLES = ['status', 'contexto', 'phone', 'message_id', 'plantilla_id'];
+
+    // Orden de estados: solo se avanza, nunca se retrocede
+    private const RANGO_ESTADOS = ['pendiente' => 0, 'enviado' => 1, 'entregado' => 2, 'abierto' => 3];
+
     public function send(Request $request)
     {
         $user = Auth::user();
         $envioWhatsapp = null;
-        $usaCredencialesPropias = false;
-        $credencialUsuario = null;
-        
-        // 1. Definición de la Validación
-        $validator = Validator::make($request->all(), [
-            'phone' => 'required|string|regex:/^57\d{10}$/', 
-            'plantilla' => 'required|string|max:255', 
-            'parameters' => 'required|array',
-            'contexto' => 'nullable|string|max:255',
-            'filter_metadata' => 'nullable|array', 
-            'aplicacion' => 'nullable|string|max:255',
-        ]);
-        
+        $cacheKeyDuplicado = null;
+
         try {
-            $duplicado = EnvioWhatsapp::where('user_id', $user->id)
-                ->where('phone', $request->phone)
-                ->where('contexto', $request->contexto ?? 'whatsapp.api_template')
-                ->where('created_at', '>=', now()->subHours(1))
-                ->whereJsonContains('campos_adicionales->raw_request', $request->all())
-                ->exists();
-            
-            if ($duplicado) {
+            // 1. Validación PRIMERO (antes de tocar la BD)
+            $validator = Validator::make($request->all(), [
+                'phone' => 'required|string|regex:/^57\d{10}$/',
+                'plantilla' => 'required|string|max:255',
+                'parameters' => 'required|array',
+                'mediaUrl' => 'nullable|url|max:2048',
+                'contexto' => 'nullable|string|max:255',
+                'filter_metadata' => 'nullable|array',
+                'aplicacion' => 'nullable|string|max:255',
+            ]);
+
+            if ($validator->fails()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $validator->errors()
+                ], 422);
+            }
+
+            // 2. Plantilla
+            $template = WhatsappTemplate::where('nombre', $request->plantilla)
+                ->where('activo', 1)
+                ->first();
+
+            if (!$template) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Plantilla no encontrada'
+                ], 404);
+            }
+
+            // 3. Anti-duplicados (1 hora). Atómico con Cache::add.
+            //    Si el cliente manda el header Idempotency-Key, se usa ese; si no, un hash del contenido.
+            $contexto = $request->contexto ?? 'whatsapp.api_template';
+            $parametros = $request->parameters;
+            ksort($parametros);
+
+            $idempotencyKey = $request->header('Idempotency-Key');
+            $huella = $idempotencyKey
+                ? 'key:' . $idempotencyKey
+                : hash('sha256', json_encode([
+                    $request->phone,
+                    $request->plantilla,
+                    $parametros,
+                    $request->mediaUrl,
+                    $contexto,
+                ]));
+
+            $cacheKeyDuplicado = "whatsapp:dup:{$user->id}:" . hash('sha256', $huella);
+
+            if (!Cache::add($cacheKeyDuplicado, true, now()->addHour())) {
+                $cacheKeyDuplicado = null; // no borrar la llave de la otra petición
                 Log::warning('Envío duplicado bloqueado', [
                     'user_id' => $user->id,
                     'phone' => $request->phone,
-                    'contexto' => $request->contexto
+                    'contexto' => $contexto
                 ]);
-                
+
                 return response()->json([
-                    "success" => false,
-                    "message" => "Ya existe un envío idéntico en proceso. Por favor espere 1 hora.",
-                    "duplicate" => true
-                ], 429);
+                    'success' => false,
+                    'message' => 'Ya existe un envío idéntico en la última hora.',
+                    'duplicate' => true
+                ], 409);
             }
-            
-            // 2. Verificar credenciales
+
+            // 4. Credenciales (solo informativo para la respuesta)
             $credencialUsuario = CredencialEnvio::porUsuario($user->id)
                 ->porTipo(CredencialEnvio::TIPO_WHATSAPP)
                 ->activas()
                 ->predeterminadas()
                 ->first();
-            
-            $usaCredencialesPropias = !is_null($credencialUsuario);
 
-            $template = WhatsappTemplate::where('nombre', $request->plantilla)
-                ->where('activo', 1)
-                ->first();
-
-            // 3. Crear el registro
+            // 5. Crear registro
             $envioWhatsapp = EnvioWhatsapp::create([
                 'user_id' => $user->id,
-                'plantilla_id' => $template ? $template->content_sid : 'FALLO_VALIDACION', 
-                'phone' => $request->phone ?? 'FALLO_VALIDACION',
-                'contexto' => $request->contexto ?? 'whatsapp.api_template',
-                'status' => EnvioWhatsapp::STATUS_EN_COLA, 
-                'filter_metadata' => $request->filter_metadata ?? [], 
-                // 'campos_adicionales' => [
-                //     'parameters' => $request->parameters,
-                //     'aplicacion' => $request->aplicacion ?? 'api',
-                //     'usa_credenciales_propias' => $usaCredencialesPropias,
-                //     'credencial_id' => $credencialUsuario?->id,
-                //     'raw_request' => $request->all(),
-                // ]
+                'plantilla_id' => $template->content_sid,
+                'phone' => $request->phone,
+                'contexto' => $contexto,
+                'status' => EnvioWhatsapp::STATUS_EN_COLA,
+                'filter_metadata' => $request->filter_metadata ?? [],
             ]);
 
-            if (!$template) {
-                $envioWhatsapp->update(['status' => EnvioWhatsapp::STATUS_FALLIDO]);
-                
-                EnvioWhatsappDetalle::create([
-                    'id_whatsapp' => $envioWhatsapp->id,
-                    'phone' => $request->phone ?? 'validation_error',
-                    'event' => 'Error API (Template)',
-                    'response' => 'Plantilla no encontrada: ' . $request->plantilla,
-                    'error_message' => 'Fallo de validación: plantilla no encontrada',
-                    'timestamp' => now(),
-                    // 'campos_adicionales' => json_encode(['request_data' => $request->all()]),
-                ]);
+            // 6. Guardar el payload. NO se despacha aquí: el comando whatsapp:despachar
+            //    lo encola cuando hay cupo, repartiendo equitativamente entre empresas.
+            DB::table('envios_whatsapp')->where('id', $envioWhatsapp->id)->update([
+                'payload' => json_encode([
+                    'content_sid' => $template->content_sid,
+                    'parameters' => $request->parameters,
+                    'media_url' => $request->mediaUrl ?? null,
+                ]),
+            ]);
 
-                return response()->json([
-                    "success" => false,
-                    "message" => "Plantilla no encontrada"
-                ], 404);
-            }
-
-            // Validación de Laravel
-            if ($validator->fails()) {
-                $errorMessages = $validator->errors()->all();
-                $fullErrorMessage = implode('; ', $errorMessages);
-
-                $envioWhatsapp->update(['status' => EnvioWhatsapp::STATUS_FALLIDO]);
-                
-                EnvioWhatsappDetalle::create([
-                    'id_whatsapp' => $envioWhatsapp->id,
-                    'phone' => $request->phone ?? 'validation_error',
-                    'event' => 'Error API (Validación)',
-                    'response' => json_encode(['errors' => $errorMessages]),
-                    'error_message' => 'Fallo de validación en la solicitud: ' . $fullErrorMessage,
-                    'timestamp' => now(),
-                    // 'campos_adicionales' => json_encode(['request_data' => $request->all()]),
-                ]);
-                
-                return response()->json([
-                    "success" => false,
-                    "message" => $validator->errors()
-                ], 422);
-            }
-            
-            $mediaUrl = $request->mediaUrl ?? null;
-
-            // 4. Despachar el job
-            SendSingleWhatsapp::dispatch(
-                $request->phone,
-                $template->content_sid,
-                $request->parameters,
-                $mediaUrl,
-                $envioWhatsapp->id,
-                $user->id 
-            )->onQueue('whatsapp');
-            
-            // 5. Respuesta
+            // 7. Respuesta
             $configWhatsapp = ConfiguracionEnvio::porTipo(ConfiguracionEnvio::TIPO_WHATSAPP)->first();
-            
+
             return response()->json([
                 'success' => true,
                 'message' => 'Mensaje de WhatsApp encolado correctamente.',
                 'envio_id' => $envioWhatsapp->id,
                 'status' => EnvioWhatsapp::STATUS_EN_COLA,
-                'credenciales_usadas' => $usaCredencialesPropias ? 'propias' : 'sistema',
+                'credenciales_usadas' => $credencialUsuario ? 'propias' : 'sistema',
                 'limites' => $configWhatsapp ? [
                     'por_minuto' => $configWhatsapp->limite_por_minuto,
                     'por_hora' => $configWhatsapp->limite_por_hora,
@@ -160,34 +140,37 @@ class WhatsappController extends Controller
                 ] : null
             ], 202);
 
-        } catch (\Exception $e) {
-            $errorMessage = "Error al intentar crear el envío o despachar el Job: " . $e->getMessage();
+        } catch (\Throwable $e) {
             Log::error('WhatsappController@send: Error fatal', [
-                'error' => $errorMessage,
-                'request' => $request->all(),
+                'error' => $e->getMessage(),
+                'line' => $e->getLine(),
             ]);
 
+            // Liberar la llave anti-duplicado para que el cliente pueda reintentar
+            if ($cacheKeyDuplicado) {
+                Cache::forget($cacheKeyDuplicado);
+            }
+
             if ($envioWhatsapp) {
-                $envioWhatsapp->update(['status' => EnvioWhatsapp::STATUS_FALLIDO]);
-                
-                EnvioWhatsappDetalle::create([
-                    'id_whatsapp' => $envioWhatsapp->id,
-                    'phone' => $request->phone ?? 'validation_error',
-                    'event' => 'Error API (Fatal)',
-                    'response' => ['error_interno' => $errorMessage],
-                    'error_message' => 'Fallo interno. El envío no pudo ser procesado.',
-                    'timestamp' => now(),
-                    'campos_adicionales' => [
-                        'exception_class' => get_class($e),
-                        'line' => $e->getLine(),
-                        'request_data' => $request->all(),
-                    ],
-                ]);
+                try {
+                    $envioWhatsapp->update(['status' => EnvioWhatsapp::STATUS_FALLIDO]);
+
+                    EnvioWhatsappDetalle::create([
+                        'id_whatsapp' => $envioWhatsapp->id,
+                        'phone' => $request->phone ?? 'validation_error',
+                        'event' => 'Error API (Fatal)',
+                        'response' => json_encode(['error_interno' => $e->getMessage()]),
+                        'error_message' => 'Fallo interno. El envío no pudo ser procesado.',
+                        'timestamp' => now(),
+                    ]);
+                } catch (\Throwable $inner) {
+                    Log::error('No se pudo registrar el detalle del error', ['error' => $inner->getMessage()]);
+                }
             }
 
             return response()->json([
-                "success" => false,
-                "message" => "Fallo interno del servidor: " . $e->getMessage()
+                'success' => false,
+                'message' => 'Fallo interno del servidor.'
             ], 500);
         }
     }
@@ -195,25 +178,25 @@ class WhatsappController extends Controller
     public function list(Request $request)
     {
         try {
-            // 1. Parámetros de DataTables
+            // 1. Parámetros DataTables
             $draw = $request->get('draw');
-            $start = $request->get("start");
-            $length = $request->get("length", 20); 
+            $start = max((int) $request->get('start', 0), 0);
+            $length = min(max((int) $request->get('length', 20), 1), 100); // tope de 100
             $searchValue = $request->get('search')['value'] ?? null;
-            
-            // Ordenamiento
-            $columnIndex_arr = $request->get('order');
-            $columnName_arr = $request->get('columns');
-            $order_arr = $request->get('order');
-            
-            $columnIndex = $columnIndex_arr[0]['column'] ?? 0; 
-            $columnName = $columnName_arr[$columnIndex]['data'] ?? 'id'; 
-            $columnSortOrder = $order_arr[0]['dir'] ?? 'desc'; 
+
+            $order = $request->get('order');
+            $columns = $request->get('columns');
+            $columnIndex = $order[0]['column'] ?? 0;
+            $columnName = $columns[$columnIndex]['data'] ?? 'id';
+            $columnSortOrder = strtolower($order[0]['dir'] ?? 'desc') === 'asc' ? 'asc' : 'desc';
 
             $userId = $request->user()->id;
 
-            // 2. Consulta Base con relaciones y selección de campos formateados
-            $query = EnvioWhatsapp::with(['detalles', 'user'])
+            // 2. Total sin filtros
+            $totalRecords = EnvioWhatsapp::where('user_id', $userId)->count();
+
+            // 3. Consulta base
+            $query = EnvioWhatsapp::with('detalles')
                 ->select(
                     '*',
                     DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
@@ -221,221 +204,195 @@ class WhatsappController extends Controller
                 )
                 ->where('user_id', $userId);
 
-            // 3. Total de registros (antes de filtrar)
-            $totalRecords = $query->count();
-
-            // -------------------------------------------------------------------
-            // 4. Aplicación de Filtros Dinámicos (incluyendo JSON Metadata)
-            // -------------------------------------------------------------------
-            
-            // Excluir parámetros que ya son de DataTables o de uso interno
-            $ignoredParams = [
-                'draw',
-                'start',
-                'length',
-                'search',
-                'order',
-                'columns',
-                '_',
-                'fecha_desde',
-                'fecha_hasta',
-                'phone',
-                'estado'
-            ];
-            
-            $fechaDesde = $request->query('fecha_desde');
-            $fechaHasta = $request->query('fecha_hasta');
-            $estado = $request->query('estado');
-
-            if (!empty($fechaDesde)) {
-                $query->where('created_at', '>=', $fechaDesde . ' 00:00:00');
+            // 4. Filtros
+            if ($desde = $request->query('fecha_desde')) {
+                $query->where('created_at', '>=', $desde . ' 00:00:00');
             }
-
-            if (!empty($fechaHasta)) {
-                $query->where('created_at', '<=', $fechaHasta . ' 23:59:59');
+            if ($hasta = $request->query('fecha_hasta')) {
+                $query->where('created_at', '<=', $hasta . ' 23:59:59');
             }
-
-            if (!empty($estado)) {
+            if ($estado = $request->query('estado')) {
                 $query->where('status', $estado);
             }
 
-            foreach ($request->query() as $key => $value) {
+            $ignorados = [
+                'draw', 'start', 'length', 'search', 'order', 'columns', '_',
+                'fecha_desde', 'fecha_hasta', 'estado',
+            ];
 
-                if (in_array($key, $ignoredParams) || $value === '' || is_null($value)) {
+            foreach ($request->query() as $key => $value) {
+                if (in_array($key, $ignorados, true) || $value === '' || is_null($value) || is_array($value)) {
                     continue;
                 }
 
-                // ✅ FILTRO NORMAL (columnas reales)
-                if (Schema::hasColumn('envios_whatsapp', $key)) {
+                // Columna real (lista blanca fija, sin consultar el esquema)
+                if (in_array($key, self::FILTRABLES, true)) {
                     $query->where($key, $value);
                     continue;
                 }
 
-                // ✅ FILTRO JSON (solo si NO es columna)
-                $query->where(function ($q) use ($key, $value) {
-                    $q->whereJsonContains("filter_metadata->{$key}", (int) $value)
-                    ->orWhereJsonContains("filter_metadata->{$key}", (string) $value);
-                });
+                // Filtro JSON: solo claves alfanuméricas seguras
+                if (preg_match('/^[A-Za-z0-9_]+$/', $key)) {
+                    $query->where(function ($q) use ($key, $value) {
+                        $q->whereJsonContains("filter_metadata->{$key}", (int) $value)
+                          ->orWhereJsonContains("filter_metadata->{$key}", (string) $value);
+                    });
+                }
             }
-            
-            // -------------------------------------------------------------------
 
-            // 5. Búsqueda general de DataTables
+            // 5. Búsqueda general
             if (!empty($searchValue)) {
-                $query->where(function($q) use ($searchValue) {
+                $query->where(function ($q) use ($searchValue) {
                     $q->where('phone', 'like', '%' . $searchValue . '%')
-                    ->orWhere('status', 'like', '%' . $searchValue . '%')
-                    ->orWhere('message_id', 'like', '%' . $searchValue . '%');
+                      ->orWhere('status', 'like', '%' . $searchValue . '%')
+                      ->orWhere('message_id', 'like', '%' . $searchValue . '%');
                 });
             }
 
-            // 6. Total de registros filtrados (para la paginación correcta)
-            $totalRecordwithFilter = $query->count();
+            // 6. Total filtrado
+            $totalRecordwithFilter = (clone $query)->count();
 
-            // 7. Ordenamiento Dinámico
-            $validSortColumns = ['id', 'phone', 'status', 'created_at', 'updated_at'];
-            
-            if (in_array($columnName, $validSortColumns)) {
+            // 7. Orden
+            if (in_array($columnName, ['id', 'phone', 'status', 'created_at', 'updated_at'], true)) {
                 $query->orderBy($columnName, $columnSortOrder);
             } else {
-                $query->orderBy('id', 'DESC'); 
+                $query->orderBy('id', 'DESC');
             }
 
-            // 8. Paginación y Obtención de datos
-            $records = $query->skip($start)
-                ->take($length)
-                ->get();
+            // 8. Datos
+            $records = $query->skip($start)->take($length)->get();
 
-            // 9. Respuesta JSON
             return response()->json([
                 'success' => true,
                 'draw' => intval($draw),
-                'iTotalRecords' => $totalRecords, 
-                'iTotalDisplayRecords' => $totalRecordwithFilter, 
-                'data' => $records, 
+                'iTotalRecords' => $totalRecords,
+                'iTotalDisplayRecords' => $totalRecordwithFilter,
+                'data' => $records,
                 'message' => 'Envíos de WhatsApp cargados con éxito!'
             ]);
-        } catch (Exception $e) {
-            // Manejo de errores profesional
+        } catch (\Throwable $e) {
+            Log::error('WhatsappController@list', ['error' => $e->getMessage()]);
             return response()->json([
-                "success" => false,
+                'success' => false,
                 'data' => [],
-                "message" => "Ocurrió un error al procesar la solicitud: " . $e->getMessage()
-            ], 500); // Usamos 500 para errores internos inesperados
+                'message' => 'Ocurrió un error al procesar la solicitud.'
+            ], 500);
         }
     }
 
     public function detail(Request $request)
     {
         try {
-            // 1. Extracción de Parámetros DataTables
             $draw = $request->get('draw');
-            $start = $request->get("start");
-            // Se usa $length para la paginación, si no está definido, usamos un valor sensato.
-            $length = $request->get("length", 20); 
-            
-            // ID del envío principal (parámetro esencial para este método)
-            $whatSappId = $request->get('id'); 
-            
-            // Parámetros de ordenamiento
-            $columnIndex_arr = $request->get('order');
-            $columnName_arr = $request->get('columns');
-            $order_arr = $request->get('order');
-            
-            // Determinación de la columna y el orden para la consulta
-            $columnIndex = $columnIndex_arr[0]['column'] ?? 0; 
-            $columnName = $columnName_arr[$columnIndex]['data'] ?? 'id'; 
-            $columnSortOrder = $order_arr[0]['dir'] ?? 'desc'; 
+            $start = max((int) $request->get('start', 0), 0);
+            $length = min(max((int) $request->get('length', 20), 1), 100);
+            $whatsappId = $request->get('id');
 
-            if (!$whatSappId) {
-                 return response()->json([
+            $order = $request->get('order');
+            $columns = $request->get('columns');
+            $columnIndex = $order[0]['column'] ?? 0;
+            $columnName = $columns[$columnIndex]['data'] ?? 'id';
+            $columnSortOrder = strtolower($order[0]['dir'] ?? 'desc') === 'asc' ? 'asc' : 'desc';
+
+            if (!$whatsappId) {
+                return response()->json([
                     'success' => false,
                     'message' => 'El parámetro "id" del envío es obligatorio.',
                 ], 400);
             }
 
-            // 2. Consulta Base y Filtro de Seguridad
-            $query = EnvioWhatsappDetalle::with('whatsapp')
-                // 2.1. Filtro por el ID del envío principal
-                ->where('id_whatsapp', $whatSappId);
+            // SEGURIDAD: el envío debe pertenecer al usuario autenticado
+            $envio = EnvioWhatsapp::where('id', $whatsappId)
+                ->where('user_id', $request->user()->id)
+                ->first();
 
-            // 3. Total de registros filtrados (antes de la paginación)
-            $totalRecordwithFilter = $query->count();
-            // Para el detalle, el total de registros es igual al total filtrado.
-            $totalRecords = $totalRecordwithFilter; 
-            
-            // 4. Ordenamiento Dinámico
-            // Define las columnas válidas para ordenar en la tabla EnvioEmailDetalle
-            $validSortColumns = ['id', 'created_at', 'updated_at', 'status_evento']; 
-            
-            if (in_array($columnName, $validSortColumns)) {
-                $query->orderBy($columnName, $columnSortOrder);
-            } else {
-                // Por defecto, ordena por la columna de creación de forma descendente.
-                $query->orderBy('created_at', 'DESC'); 
+            if (!$envio) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Envío no encontrado.',
+                ], 404);
             }
 
-            // 5. Selección de Columnas (incluyendo formato de fechas)
-            $query->select(
-                '*',
-                // Usamos la función de DB para formatear fechas
-                DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
-                DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion")
-            );
+            $query = EnvioWhatsappDetalle::where('id_whatsapp', $envio->id);
 
-            // 6. Paginación y Obtención de datos
-            $records = $query->skip($start)
+            $totalRecordwithFilter = $query->count();
+            $totalRecords = $totalRecordwithFilter;
+
+            if (in_array($columnName, ['id', 'created_at', 'updated_at', 'event'], true)) {
+                $query->orderBy($columnName, $columnSortOrder);
+            } else {
+                $query->orderBy('created_at', 'DESC');
+            }
+
+            $records = $query->select(
+                    '*',
+                    DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
+                    DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion")
+                )
+                ->skip($start)
                 ->take($length)
                 ->get();
-            
-            // 7. Respuesta JSON
+
             return response()->json([
                 'success' => true,
                 'draw' => intval($draw),
-                'iTotalRecords' => $totalRecords, 
-                'iTotalDisplayRecords' => $totalRecordwithFilter, 
-                'data' => $records, 
+                'iTotalRecords' => $totalRecords,
+                'iTotalDisplayRecords' => $totalRecordwithFilter,
+                'data' => $records,
                 'message' => 'Whatsapp detalle generado con éxito!'
             ]);
 
-        } catch (Exception $e) {
-
+        } catch (\Throwable $e) {
+            Log::error('WhatsappController@detail', ['error' => $e->getMessage()]);
             return response()->json([
-                "success" => false,
+                'success' => false,
                 'data' => [],
-                "message" => "Ocurrió un error al procesar la solicitud: " . $e->getMessage()
+                'message' => 'Ocurrió un error al procesar la solicitud.'
             ], 500);
         }
     }
 
     public function webHook(Request $request)
     {
-        // 1. Obtener el ID del mensaje del proveedor
         $messageSid = $request->input('MessageSid');
-        $statusRaw = $request->input('SmsStatus') ?? $request->input('MessageStatus');
-        $MessageStatus1 = $request->input('MessageStatus');
-        $SmsStatus1 = $request->input('SmsStatus');
+        $statusRaw = $request->input('MessageStatus') ?? $request->input('SmsStatus');
 
-        // 2. Buscar el envío padre
-        $envio = EnvioWhatsapp::where('message_id', $messageSid)->first();
+        if (!$messageSid || !$statusRaw) {
+            return response()->json(['success' => false, 'message' => 'Payload inválido'], 400);
+        }
+
+        // 1. Buscar el envío. Pequeña espera por si el webhook llega antes de que el job guarde el message_id
+        $envio = null;
+        for ($i = 0; $i < 4; $i++) {
+            $envio = EnvioWhatsapp::where('message_id', $messageSid)->first();
+            if ($envio) {
+                break;
+            }
+            usleep(500000); // 0.5 s
+        }
 
         if (!$envio) {
-            Log::error("Webhook WhatsApp: No se encontró envío relacionado con SID: $messageSid", [
-                "SmsStatus1" => $SmsStatus1,
-                "MessageStatus1" => $MessageStatus1
+            Log::error("Webhook WhatsApp: no se encontró envío con SID: $messageSid", [
+                'status' => $statusRaw
             ]);
-            return response()->json([
-                'success' => false,
-                'message' => 'Envio no encontrado'
-            ], 404);
+            return response()->json(['success' => false, 'message' => 'Envio no encontrado'], 404);
+        }
+
+        // 2. Validar firma de Twilio
+        if (!$this->firmaTwilioValida($request, $envio)) {
+            Log::warning('Webhook WhatsApp: firma inválida', ['sid' => $messageSid]);
+            return response()->json(['success' => false, 'message' => 'Firma inválida'], 403);
         }
 
         try {
-
             // 3. Mapeo de estados
-            $status = 'pendiente';
-
             switch ($statusRaw) {
+                case 'queued':
+                case 'accepted':
+                case 'sending':
+                case 'scheduled':
+                    $status = 'pendiente';
+                    break;
                 case 'sent':
                     $status = 'enviado';
                     break;
@@ -450,43 +407,36 @@ class WhatsappController extends Controller
                     $status = 'fallido';
                     break;
                 default:
-                    $status = $statusRaw;
+                    $status = null; // desconocido: se registra el detalle pero no se toca el padre
                     break;
             }
 
-            // 4. Actualizar el estado del padre
-            if ($status && $envio->status != 'fallido') {
+            // 4. Actualizar el padre SOLO si el estado avanza
+            if ($status && $this->debeActualizarEstado($envio->status, $status)) {
                 $envio->status = $status;
                 $envio->save();
             }
-            
-            // 5. Crear el registro en la tabla DETALLE
+
+            // 5. Detalle
             EnvioWhatsappDetalle::create([
-                'id_whatsapp'        => $envio->id,
-                'phone'              => $request->input('To'), // El número destino
-                'event'              => $status,               // El estado traducido
-                'message_id'         => $messageSid,
-                'response'           => json_encode($request->all()), // Guardamos todo el payload por seguridad
-                'timestamp'          => now(),
-                'error_code'         => $request->input('ErrorCode', null),    // Si falla, Twilio manda esto
-                'error_message'      => $request->input('ErrorMessage', null), // Si falla, Twilio manda esto
-                // 'campos_adicionales' => [
-                //     'account_sid' => $request->input('AccountSid'),
-                //     'from'        => $request->input('From'),
-                //     'raw_status'  => $statusRaw
-                // ]
+                'id_whatsapp'   => $envio->id,
+                'phone'         => $request->input('To'),
+                'event'         => $status ?? $statusRaw,
+                'message_id'    => $messageSid,
+                'response'      => json_encode($request->all()),
+                'timestamp'     => now(),
+                'error_code'    => $request->input('ErrorCode'),
+                'error_message' => $request->input('ErrorMessage'),
             ]);
 
-        } catch (\Exception $e) {
-
-            Log::error("Error guardando detalle Whatsapp: " . $e->getMessage(), [
-                "estado" => $status,
-                "MessageStatus1" => $MessageStatus1
+        } catch (\Throwable $e) {
+            Log::error('Error guardando detalle Whatsapp: ' . $e->getMessage(), [
+                'estado' => $statusRaw,
             ]);
 
             return response()->json([
-                'success' => true,
-                'message' => 'Estado actualizado, pero fallo al guardar detalle'
+                'success' => false,
+                'message' => 'Fallo al guardar el estado'
             ], 500);
         }
 
@@ -494,5 +444,69 @@ class WhatsappController extends Controller
             'success' => true,
             'message' => 'Estado y detalle guardados correctamente'
         ], 200);
+    }
+
+    /**
+     * Los estados solo avanzan. "fallido" aplica salvo que ya esté entregado/abierto.
+     */
+    private function debeActualizarEstado(?string $actual, string $nuevo): bool
+    {
+        if ($nuevo === 'fallido') {
+            return !in_array($actual, ['entregado', 'abierto'], true);
+        }
+
+        if ($actual === 'fallido') {
+            return false;
+        }
+
+        $rangoNuevo = self::RANGO_ESTADOS[$nuevo] ?? -1;
+        $rangoActual = self::RANGO_ESTADOS[$actual] ?? -1;
+
+        return $rangoNuevo > $rangoActual;
+    }
+
+    /**
+     * Valida X-Twilio-Signature (HMAC-SHA1) usando el auth token del cliente o el del sistema.
+     * Se puede desactivar en local con services.twilio.validate_webhook = false.
+     */
+    private function firmaTwilioValida(Request $request, EnvioWhatsapp $envio): bool
+    {
+        if (!config('services.twilio.validate_webhook', true)) {
+            return true;
+        }
+
+        $firma = $request->header('X-Twilio-Signature');
+        if (!$firma) {
+            return false;
+        }
+
+        $authToken = null;
+
+        $credencial = CredencialEnvio::porUsuario($envio->user_id)
+            ->porTipo(CredencialEnvio::TIPO_WHATSAPP)
+            ->activas()
+            ->predeterminadas()
+            ->first();
+
+        if ($credencial) {
+            $authToken = $credencial->credenciales_desencriptadas['auth_token'] ?? null;
+        }
+
+        $authToken = $authToken ?: config('services.twilio.auth_token');
+
+        if (!$authToken) {
+            return false;
+        }
+
+        $data = $request->fullUrl();
+        $params = $request->post();
+        ksort($params);
+        foreach ($params as $key => $value) {
+            $data .= $key . (is_array($value) ? implode('', $value) : $value);
+        }
+
+        $esperada = base64_encode(hash_hmac('sha1', $data, $authToken, true));
+
+        return hash_equals($esperada, $firma);
     }
 }

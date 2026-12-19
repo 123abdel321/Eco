@@ -14,108 +14,113 @@ use Illuminate\Queue\InteractsWithQueue;
 use Symfony\Component\Mailer\SentMessage;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
-use Illuminate\Queue\Middleware\RateLimited;
 //MODELS
 use App\Models\CredencialEnvio;
 use App\Models\Sistema\EnvioEmail;
+use App\Models\Sistema\EnvioEmailDetalle;
 use App\Models\Sistema\ConfiguracionEnvio;
-//MAIL
-use App\Mail\RawHtmlMailable;
 
 class SendSingleEmail implements ShouldQueue
 {
     use Batchable, Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public $tries = 20;
+    // Sin límite de intentos: los release() por rate limit NO deben matar el job.
+    // El límite real lo ponen retryUntil() (tiempo) y maxExceptions (errores reales).
+    public $tries = 0;
     public $timeout = 300;
     public $maxExceptions = 3;
+    public $backoff = [30, 60, 120];
 
+    // Los parámetros obligatorios van primero (los opcionales después, requerido por PHP 8+)
     public function __construct(
         public string $aplicacion,
         public string $email,
         public string $asunto,
         public string $from_name,
         public string $html,
-        public array $archivos = [],
-        public array $metadata = [],
         public int $envioEmailId,
-        public ?int $userId = null
+        public ?int $userId = null,
+        public array $archivos = [],
+        public array $metadata = []
     ) {}
 
-    public function middleware()
+    public function retryUntil()
     {
-        return [
-            new RateLimited('email'),
-        ];
+        return now()->addHours(6);
     }
+
+    // Se eliminó el middleware RateLimited('email'): ya existe RateLimitingHelper
+    // (con límites desde BD). Dos capas hacían rebotar el job innecesariamente.
 
     public function handle()
     {
-        // 1: Obtener la configuración del límite
+        // 0. Registro del envío
+        $envioEmail = EnvioEmail::find($this->envioEmailId);
+        if (!$envioEmail) {
+            Log::error('EnvioEmail no encontrado', ['id' => $this->envioEmailId]);
+            return;
+        }
+
+        // Idempotencia: si ya salió, no reenviar
+        if (in_array($envioEmail->status, [
+            EnvioEmail::STATUS_ENVIADO,
+            EnvioEmail::STATUS_ENTREGADO,
+            EnvioEmail::STATUS_LEIDO,
+            EnvioEmail::STATUS_DIFERIDO,
+        ])) {
+            return;
+        }
+
+        // 1. Configuración de límites
         $config = ConfiguracionEnvio::porTipo(ConfiguracionEnvio::TIPO_EMAIL)
             ->activo()
             ->first();
 
-        // Manejo de configuración faltante antes del try/catch
         if (!$config) {
-            Log::warning('Configuración de email no encontrada o inactiva. Deteniendo Job.', [
+            Log::warning('Configuración de email no encontrada o inactiva. Reintentando en 5 min.', [
                 'envio_id' => $this->envioEmailId
             ]);
-            $this->actualizarEstadoEnvio(EnvioEmail::STATUS_FALLIDO, 'Configuración global de envío inactiva.');
+            $this->release(300);
             return;
         }
-        
+
+        $driverTemporal = null;
+
         try {
-            // 1. Verificar rate limiting GLOBAL para Email
+            // 2. Rate limiting global
             if (!RateLimitingHelper::puedeEnviar(
-                'email', 
-                $config->limite_por_minuto, 
-                $config->limite_por_hora, 
+                'email',
+                $config->limite_por_minuto,
+                $config->limite_por_hora,
                 $config->limite_por_dia
             )) {
-                Log::warning('Límite de rate de Email alcanzado. Reintentando Job en 60 segundos.', [
-                    'envio_id' => $this->envioEmailId
-                ]);
                 $this->release(60);
                 return;
             }
 
-            // 2. Obtener el registro
-            $envioEmail = EnvioEmail::find($this->envioEmailId);
-            if (!$envioEmail) {
-                Log::error('EnvioEmail no encontrado', [
-                    'id' => $this->envioEmailId
-                ]);
-                return;
-            }
-
-            // 3. Registrar el envío (usando el Helper, que utiliza Cache)
+            // 3. Registrar el envío en el contador
             RateLimitingHelper::registrarEnvio('email');
 
-            // 4. Obtener credenciales del usuario y configurar el driver
+            // 4. Driver (del usuario o del sistema)
             $driver = $this->configurarDriverDeEnvio();
-
-            $finalConfig = Config::get("mail.mailers.{$driver}");
-
-            $fromAddress = $finalConfig['from']['address'] ?? 
-                $finalConfig['address'] ?? // Fallback: A veces la dirección queda fuera del array 'from'
-                'Configuración de remitente NO ENCONTRADA';
-
-            $fromName = $finalConfig['from']['name'] ?? 'N/A';
-            if ($this->from_name) {
-                $fromName = $this->from_name;
+            if (str_starts_with($driver, 'user_')) {
+                $driverTemporal = $driver;
+                // El worker es persistente: descartar cualquier mailer cacheado con credenciales viejas
+                Mail::purge($driver);
             }
-            
-            // 5. Crear la clase Mailable ANÓNIMA
-            $email = new class($this->aplicacion, $this->email, $this->asunto, $this->html, $this->archivos) extends Mailable {
-                
-                private $emailAsunto;
-                private $emailHtml;
-                private $emailArchivos;
 
-                public function __construct(string $aplicacion, string $email, string $asunto, string $html, array $archivos)
+            $mailerConfig = Config::get("mail.mailers.{$driver}") ?? [];
+            $fromAddress = $mailerConfig['from']['address'] ?? Config::get('mail.from.address');
+            $fromName = $this->from_name ?: ($mailerConfig['from']['name'] ?? Config::get('mail.from.name'));
+
+            // 5. Mailable
+            $mailable = new class($this->asunto, $this->html, $this->archivos) extends Mailable {
+                private string $emailAsunto;
+                private string $emailHtml;
+                private array $emailArchivos;
+
+                public function __construct(string $asunto, string $html, array $archivos)
                 {
-                    // Almacenamos los datos necesarios para el método build()
                     $this->emailAsunto = $asunto;
                     $this->emailHtml = $html;
                     $this->emailArchivos = $archivos;
@@ -123,15 +128,12 @@ class SendSingleEmail implements ShouldQueue
 
                 public function build()
                 {
-                    $this->subject($this->emailAsunto)
-                         ->html($this->emailHtml); // Usamos el método html() de Mailable
+                    $this->subject($this->emailAsunto)->html($this->emailHtml);
 
-                    // Adjuntar archivos si existen
                     foreach ($this->emailArchivos as $archivo) {
-                        // Decodificamos el contenido base64 antes de adjuntar
                         $this->attachData(
-                            base64_decode($archivo['contenido']), 
-                            $archivo['nombre'], 
+                            base64_decode($archivo['contenido']),
+                            $archivo['nombre'],
                             ['mime' => $archivo['mime'] ?? 'application/octet-stream']
                         );
                     }
@@ -139,166 +141,128 @@ class SendSingleEmail implements ShouldQueue
                     return $this;
                 }
             };
-            
-            // CRÍTICO: Forzar el remitente en el Mailable para asegurar que use la credencial.
-            if ($fromAddress !== 'Configuración de remitente NO ENCONTRADA') {
-                $email->from($fromAddress, $fromName);
+
+            if ($fromAddress) {
+                $mailable->from($fromAddress, $fromName);
             }
 
-            // 6. Enviar con el driver configurado
-            $response = Mail::mailer($driver)->to($this->email)->send($email);
-            
-            // 7. Actualizar estado y obtener Message ID (AJUSTE CRÍTICO DE TIPO APLICADO AQUÍ)
+            // 6. Enviar
+            $response = Mail::mailer($driver)->to($this->email)->send($mailable);
+
+            // 7. Message ID real (sin inventar IDs falsos)
             $messageId = null;
-            
             if ($response instanceof \Illuminate\Mail\SentMessage) {
-                // Caso 1: Laravel devuelve el objeto wrapper esperado
                 $messageId = $response->getSymfonySentMessage()?->getMessageId();
             } elseif ($response instanceof SentMessage) {
-                 // Caso 2: Laravel devuelve directamente el objeto de Symfony
                 $messageId = $response->getMessageId();
-            } elseif ($response === 1 || $response === 0 || $response === true) {
-                // Generamos un ID local temporal para el registro.
-                $messageId = 'SUCCESS_SENT_LOCAL-' . uniqid(); 
             } else {
-                // Caso 4: Tipo de respuesta inesperado
-                Log::warning('Respuesta de Mailer: Tipo de respuesta inesperado.', ['response_type' => gettype($response)]);
-                $messageId = 'UNKNOWN_RESPONSE-' . uniqid();
+                Log::warning('Respuesta de Mailer sin message_id', ['response_type' => gettype($response)]);
             }
-            
-            // 8. Actualizar el registro
-            $envioEmail->update([
-                'status' => EnvioEmail::STATUS_ENVIADO,
-                // Usamos sg_message_id para guardar el ID de seguimiento (real o temporal)
-                'message_id' => $messageId, 
-                // 'campos_adicionales' => array_merge(
-                //     $envioEmail->campos_adicionales ?? [],
-                //     ['enviado_en' => now()->toISOString()],
-                //     ['driver_usado' => $driver], 
-                //     ['credencial_id' => $envioEmail->campos_adicionales['credencial_id'] ?? null],
-                // )
-            ]);
 
         } catch (\Throwable $exception) {
-            Log::error('SendSingleEmail falló', [
+            // Solo log y relanzar: el estado "fallido" se marca en failed() cuando ya no hay más reintentos
+            Log::error('SendSingleEmail excepción (se reintentará si quedan intentos)', [
                 'aplicacion' => $this->aplicacion,
                 'email' => $this->email,
                 'envio_id' => $this->envioEmailId,
                 'error' => $exception->getMessage(),
             ]);
-            
-            $this->registrarError($exception);
-            
             throw $exception;
+        } finally {
+            // No dejar credenciales de clientes en la memoria del worker
+            if ($driverTemporal) {
+                Config::set("mail.mailers.{$driverTemporal}", null);
+                Mail::purge($driverTemporal);
+            }
+        }
+
+        // 8. El correo YA salió. Si falla guardar el estado, NO relanzar (provocaría un reenvío duplicado)
+        try {
+            $envioEmail->update([
+                'status' => EnvioEmail::STATUS_ENVIADO,
+                'message_id' => $messageId,
+            ]);
+        } catch (\Throwable $e) {
+            Log::critical('Email enviado pero no se pudo actualizar el registro', [
+                'envio_id' => $this->envioEmailId,
+                'message_id' => $messageId,
+                'error' => $e->getMessage(),
+            ]);
         }
     }
 
     /**
-     * Obtiene y configura un driver de mail dinámico basado en las credenciales del usuario.
-     * Retorna el nombre del driver (e.g., 'user_mailgun', 'user_smtp') o 'default' si usa el sistema.
+     * Configura un mailer dinámico con las credenciales del usuario.
+     * Devuelve el nombre del mailer, o el default del sistema si no hay credenciales.
      */
     private function configurarDriverDeEnvio(): string
     {
-        // 1. Si no hay userId, usar el driver por defecto del sistema
         if (!$this->userId) {
             return Config::get('mail.default', 'smtp');
         }
 
-        // 2. Buscar credenciales de email del usuario
         $credencial = CredencialEnvio::porUsuario($this->userId)
             ->porTipo(CredencialEnvio::TIPO_EMAIL)
             ->activas()
             ->predeterminadas()
             ->first();
 
-        // 3. Si no hay credenciales, usar el driver por defecto
         if (!$credencial) {
-            Log::info('No se encontraron credenciales de Email para el usuario. Usando driver por defecto.', [
-                'user_id' => $this->userId,
-                'envio_id' => $this->envioEmailId
-            ]);
             return Config::get('mail.default', 'smtp');
         }
 
         $creds = $credencial->credenciales_desencriptadas;
 
-        // 1. Obtener el nombre del driver (e.g., 'smtp') y asegurar que no sea vacío.
-        $driver = (isset($creds['driver']) && !empty($creds['driver'])) ? $creds['driver'] : 'smtp';
-        
-        // 2. CRÍTICO: Mapear la clave 'driver' a 'transport', ya que Laravel 9+ (Symfony Mailer)
-        // espera la clave 'transport' para definir el mecanismo de envío.
-        $creds['transport'] = $creds['transport'] ?? $creds['driver'] ?? 'smtp';
-        
+        $driver = !empty($creds['driver']) ? $creds['driver'] : 'smtp';
+
+        // Laravel 9+ (Symfony Mailer) usa la clave 'transport'
+        $creds['transport'] = $creds['transport'] ?? $driver;
+
         $creds['from'] = [
             'address' => $creds['address'] ?? null,
-            'name' => $creds['name'] ?? null
+            'name' => $creds['name'] ?? null,
         ];
-        
-        // 3. Opcional: Eliminar la clave 'driver' para evitar duplicidad o confusión en la configuración.
-        if (isset($creds['driver'])) {
-            unset($creds['driver']);
-        }
-        
-        $driverName = "user_{$this->userId}_{$driver}";
 
-        // 4. Configurar dinámicamente el driver
+        unset($creds['driver']);
+
+        $driverName = "user_{$this->userId}_{$driver}";
         Config::set("mail.mailers.{$driverName}", $creds);
 
-        // 5. Actualizar el registro de EnvioEmail para guardar el ID de la credencial usada
-        // $envioEmail = EnvioEmail::find($this->envioEmailId);
-        // if ($envioEmail) {
-        //     $envioEmail->campos_adicionales = array_merge(
-        //         $envioEmail->campos_adicionales ?? [],
-        //         ['credencial_id' => $credencial->id]
-        //     );
-        //     $envioEmail->save();
-        // }
-        
         return $driverName;
-    }
-
-    private function actualizarEstadoEnvio(string $status, ?string $mensaje = null): void
-    {
-        $envioEmail = EnvioEmail::find($this->envioEmailId);
-        if ($envioEmail) {
-            $envioEmail->update(['status' => $status]);
-        }
-    }
-
-    private function puedeEnviarEmail(): bool
-    {
-        $config = ConfiguracionEnvio::porTipo(ConfiguracionEnvio::TIPO_EMAIL)
-            ->activo()
-            ->first();
-
-        if (!$config) {
-            Log::warning('Configuración de email no encontrada o inactiva');
-            return false;
-        }
-
-        // ✅ USANDO EL HELPER
-        return RateLimitingHelper::puedeEnviar(
-            'email', 
-            $config->limite_por_minuto, 
-            $config->limite_por_hora, 
-            $config->limite_por_dia
-        );
-    }
-
-    private function registrarEnvio(): void
-    {
-        // ✅ USANDO EL HELPER
-        RateLimitingHelper::registrarEnvio('email');
     }
 
     private function registrarError(\Throwable $exception): void
     {
-        // Actualizar estado a fallido
         $envioEmail = EnvioEmail::find($this->envioEmailId);
-        if ($envioEmail) {
-            $envioEmail->update([
-                'status' => EnvioEmail::STATUS_FALLIDO
+
+        if (!$envioEmail) {
+            return;
+        }
+
+        try {
+            EnvioEmailDetalle::create([
+                'id_email' => $envioEmail->id,
+                'email' => $envioEmail->email,
+                'event' => 'JOB_FAILURE',
+                'error_message' => $exception->getMessage(),
+                'response' => json_encode([
+                    'file' => $exception->getFile(),
+                    'line' => $exception->getLine(),
+                ]),
+                'timestamp' => now()->timestamp,
             ]);
+        } catch (\Throwable $e) {
+            Log::error('No se pudo registrar el detalle del fallo del email', ['error' => $e->getMessage()]);
+        }
+
+        // No pisar un envío que ya salió
+        if (!in_array($envioEmail->status, [
+            EnvioEmail::STATUS_ENVIADO,
+            EnvioEmail::STATUS_ENTREGADO,
+            EnvioEmail::STATUS_LEIDO,
+            EnvioEmail::STATUS_DIFERIDO,
+        ])) {
+            $envioEmail->update(['status' => EnvioEmail::STATUS_FALLIDO]);
         }
     }
 

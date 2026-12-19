@@ -96,10 +96,7 @@ class AuthController extends Controller
                 ], 401);
             }
 
-            // Eliminar tokens existentes (opcional, para mayor seguridad)
-            $user->tokens()->delete();
-
-            // Crear nuevo token
+            // Los tokens anteriores siguen vigentes: son los que usan los sistemas ya conectados
             $token = $user->createToken('auth_token')->plainTextToken;
 
             return response()->json([

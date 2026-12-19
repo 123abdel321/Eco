@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Route;
 //CONTROLLERS
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\EmailController;
+use App\Http\Controllers\Api\SaldoController;
 use App\Http\Controllers\Api\WhatsappController;
 use App\Http\Controllers\Api\CredencialController;
 
@@ -33,6 +34,12 @@ Route::controller(AuthController::class)->group(function () {
     Route::post('register', 'register')->middleware('clave.registro');
 });
 
+//SALDOS: solo Portafolio ERP
+Route::controller(SaldoController::class)->middleware('clave.saldos')->prefix('admin')->group(function () {
+    Route::post('recargas', 'recargar');
+    Route::put('cupos', 'cupos');
+});
+
 //WITH TOKEN
 Route::middleware('auth:sanctum')->group(function () {
     //AUTH 
@@ -53,6 +60,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('email/send', 'send');
         Route::get('email/detail', 'detail');
     });
+    //SALDO
+    Route::get('saldo', [SaldoController::class, 'show']);
     //CREDENCIALES
     Route::controller(CredencialController::class)->prefix('credenciales')->group(function () {
         Route::get('/', 'index');

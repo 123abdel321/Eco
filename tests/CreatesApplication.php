@@ -24,6 +24,9 @@ trait CreatesApplication
             }
         }
 
+        // En producción se corren con --path; en las pruebas, junto con las demás
+        $app['migrator']->path(database_path('migrations/sistema'));
+
         return $app;
     }
 }

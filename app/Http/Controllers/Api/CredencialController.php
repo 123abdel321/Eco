@@ -162,6 +162,7 @@ class CredencialController extends Controller
             // Actualizar
             $credencial->update([
                 'credenciales' => $request->credenciales,
+                'propia' => true,
                 'activo' => $request->boolean('activo', $credencial->activo),
             ]);
             

@@ -43,4 +43,9 @@ return [
         'clave' => env('REGISTRO_CLAVE'),
     ],
 
+    // Clave que debe enviar Portafolio ERP para sumar paquetes y cambiar cupos
+    'saldos' => [
+        'clave' => env('SALDOS_CLAVE'),
+    ],
+
 ];

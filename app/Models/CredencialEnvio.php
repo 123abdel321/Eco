@@ -36,6 +36,7 @@ class CredencialEnvio extends Model
         'credenciales',
         'activo',
         'es_predeterminado',
+        'propia',
         'ultima_verificacion',
         'estado_verificacion',
         'mensaje_verificacion',
@@ -44,6 +45,7 @@ class CredencialEnvio extends Model
     protected $casts = [
         'activo' => 'boolean',
         'es_predeterminado' => 'boolean',
+        'propia' => 'boolean',
         'ultima_verificacion' => 'datetime',
     ];
 

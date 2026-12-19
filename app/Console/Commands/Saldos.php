@@ -1,0 +1,135 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Sistema\ConfiguracionEnvio;
+use App\Models\Sistema\EnvioSaldo;
+use App\Models\User;
+use App\Services\SaldoService;
+use Illuminate\Console\Command;
+use Illuminate\Support\Str;
+
+class Saldos extends Command
+{
+    protected $signature = 'eco:saldos
+                            {--tipo= : email o whatsapp}
+                            {--cuenta= : ID de la cuenta; sin ella, el cambio es para todas}
+                            {--gratis= : Envíos gratis por mes; "general" devuelve la cuenta al valor de todas}
+                            {--sin-limite= : si o no, para una cuenta}
+                            {--bloquear= : si o no, para todas: rechazar los envíos sin saldo}';
+
+    protected $description = 'Muestra el consumo del mes de cada cuenta, o cambia los envíos gratis y el bloqueo';
+
+    public function handle(SaldoService $saldos): int
+    {
+        $tipo = $this->option('tipo');
+        $cuenta = $this->option('cuenta');
+        $gratis = $this->option('gratis');
+        $sinLimite = $this->option('sin-limite');
+        $bloquear = $this->option('bloquear');
+
+        if ($tipo !== null && !in_array($tipo, SaldoService::TIPOS, true)) {
+            return $this->fallar('El tipo debe ser email o whatsapp.');
+        }
+        if ($gratis === null && $sinLimite === null && $bloquear === null) {
+            return $this->listar($saldos, $tipo, $cuenta);
+        }
+
+        if ($tipo === null) {
+            return $this->fallar('Indica --tipo=email o --tipo=whatsapp.');
+        }
+        if ($gratis !== null && !ctype_digit($gratis) && !($gratis === 'general' && $cuenta !== null)) {
+            return $this->fallar('--gratis debe ser un número (o "general", con --cuenta).');
+        }
+        foreach ([$sinLimite, $bloquear] as $opcion) {
+            if ($opcion !== null && !in_array($opcion, ['si', 'no'], true)) {
+                return $this->fallar('--sin-limite y --bloquear solo aceptan si o no.');
+            }
+        }
+
+        return $cuenta !== null
+            ? $this->cambiarCuenta($saldos, $tipo, $cuenta, $gratis, $sinLimite, $bloquear)
+            : $this->cambiarTodas($tipo, $gratis, $sinLimite, $bloquear);
+    }
+
+    private function cambiarCuenta(SaldoService $saldos, string $tipo, string $cuenta, ?string $gratis, ?string $sinLimite, ?string $bloquear): int
+    {
+        if ($bloquear !== null) {
+            return $this->fallar('--bloquear es para todas: quita --cuenta.');
+        }
+        if (!ctype_digit($cuenta) || !User::whereKey($cuenta)->exists()) {
+            return $this->fallar("No existe la cuenta {$cuenta}.");
+        }
+
+        $cambios = [];
+        if ($gratis !== null) {
+            $cambios['gratis_por_mes'] = $gratis === 'general' ? null : (int) $gratis;
+        }
+        if ($sinLimite !== null) {
+            $cambios['sin_limite'] = $sinLimite === 'si';
+        }
+        $saldos->ajustar((int) $cuenta, $tipo, $cambios);
+
+        return $this->listar($saldos, $tipo, $cuenta);
+    }
+
+    private function cambiarTodas(string $tipo, ?string $gratis, ?string $sinLimite, ?string $bloquear): int
+    {
+        if ($sinLimite !== null) {
+            return $this->fallar('--sin-limite necesita --cuenta.');
+        }
+
+        $config = ConfiguracionEnvio::porTipo($tipo)->firstOrFail();
+        if ($gratis !== null) {
+            $config->gratis_por_mes = (int) $gratis;
+        }
+        if ($bloquear === 'si' && $config->gratis_por_mes === null) {
+            return $this->fallar('Primero define los gratis: sin ese número no hay límite que aplicar.');
+        }
+        if ($bloquear !== null) {
+            $config->bloquear_sin_saldo = $bloquear === 'si';
+        }
+        $config->save();
+
+        $this->info("{$tipo}: " . ($config->gratis_por_mes ?? 'sin definir los') . ' gratis por mes, '
+            . ($config->bloquear_sin_saldo ? 'rechaza sin saldo.' : 'solo cuenta.'));
+
+        return self::SUCCESS;
+    }
+
+    private function listar(SaldoService $saldos, ?string $tipo, ?string $cuenta): int
+    {
+        $filas = EnvioSaldo::query()
+            ->when($tipo, fn ($q) => $q->where('tipo', $tipo))
+            ->when($cuenta, fn ($q) => $q->where('user_id', $cuenta))
+            ->orderBy('tipo')->orderBy('user_id')->get();
+        $nombres = User::whereIn('id', $filas->pluck('user_id'))->pluck('name', 'id');
+
+        $this->table(
+            ['ID', 'Nombre', 'Tipo', 'Gratis/mes', 'Usados', 'Sin saldo', 'Comprados', 'Credencial'],
+            $filas->map(function ($f) use ($saldos, $nombres) {
+                $r = $saldos->resumen($f->user_id, $f->tipo);
+
+                return [
+                    $f->user_id,
+                    Str::limit($nombres[$f->user_id] ?? '?', 40),
+                    $f->tipo,
+                    $r['sin_limite'] ? 'sin límite' : $r['gratis_por_mes'],
+                    $r['usados_mes'],
+                    $r['excedidos_mes'],
+                    $r['saldo_comprado'],
+                    $r['credencial_propia'] ? 'propia' : 'de Eco',
+                ];
+            })
+        );
+
+        return self::SUCCESS;
+    }
+
+    private function fallar(string $mensaje): int
+    {
+        $this->error($mensaje);
+
+        return self::FAILURE;
+    }
+}

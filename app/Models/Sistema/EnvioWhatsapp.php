@@ -23,7 +23,8 @@ class EnvioWhatsapp extends Model
         'contexto',
         'status',
         'campos_adicionales',
-        'filter_metadata'
+        'filter_metadata',
+        'cupo_origen',
     ];
 
     protected $casts = [

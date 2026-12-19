@@ -15,19 +15,22 @@ use Symfony\Component\HttpFoundation\Response;
 class ClaveRegistro
 {
     public const ENCABEZADO = 'X-Eco-Registro';
+    protected const VARIABLE = 'REGISTRO_CLAVE';
+    protected const CONFIG = 'services.registro.clave';
+    protected const MENSAJE = 'No autorizado para crear cuentas en Eco.';
 
     public function handle(Request $request, Closure $next): Response
     {
-        $clave = trim((string) config('services.registro.clave'));
-        $recibida = trim((string) $request->header(self::ENCABEZADO));
+        $clave = trim((string) config(static::CONFIG));
+        $recibida = trim((string) $request->header(static::ENCABEZADO));
 
         if (strlen($clave) < 32) {
-            Log::error('Registro cerrado: falta REGISTRO_CLAVE en el .env (mínimo 32 caracteres)');
+            Log::error('Acceso cerrado: falta ' . static::VARIABLE . ' en el .env (mínimo 32 caracteres)');
             return $this->rechazar();
         }
 
         if (!hash_equals($clave, $recibida)) {
-            Log::warning('Intento de registro sin la clave correcta', ['ip' => $request->ip()]);
+            Log::warning('Intento sin la clave correcta', ['clave' => static::VARIABLE, 'ip' => $request->ip()]);
             return $this->rechazar();
         }
 
@@ -36,6 +39,6 @@ class ClaveRegistro
 
     private function rechazar(): Response
     {
-        return response()->json(['message' => 'No autorizado para crear cuentas en Eco.'], 403);
+        return response()->json(['message' => static::MENSAJE], 403);
     }
 }

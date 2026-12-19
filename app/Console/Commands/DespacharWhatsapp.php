@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use App\Jobs\SendSingleWhatsapp;
+use App\Services\SaldoService;
 use App\Models\Sistema\EnvioWhatsapp;
 use App\Models\Sistema\EnvioWhatsappDetalle;
 use App\Models\Sistema\ConfiguracionEnvio;
@@ -177,6 +178,7 @@ class DespacharWhatsapp extends Command
         DB::connection('eco')->table('envios_whatsapp')->where('id', $fila->id)->update([
             'status' => EnvioWhatsapp::STATUS_FALLIDO,
         ]);
+        app(SaldoService::class)->devolver(ConfiguracionEnvio::TIPO_WHATSAPP, $fila->id);
 
         try {
             EnvioWhatsappDetalle::create([

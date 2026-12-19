@@ -20,6 +20,8 @@ class ConfiguracionEnvio extends Model
         'limite_por_dia',
         'activo',
         'configuracion',
+        'gratis_por_mes',
+        'bloquear_sin_saldo',
     ];
 
     protected $casts = [
@@ -28,6 +30,8 @@ class ConfiguracionEnvio extends Model
         'limite_por_minuto' => 'integer',
         'limite_por_hora' => 'integer',
         'limite_por_dia' => 'integer',
+        'gratis_por_mes' => 'integer',
+        'bloquear_sin_saldo' => 'boolean',
     ];
 
     const TIPO_EMAIL = 'email';

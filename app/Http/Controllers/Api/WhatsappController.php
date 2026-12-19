@@ -8,7 +8,9 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use App\Exceptions\SinSaldoException;
 use App\Http\Controllers\Controller;
+use App\Services\SaldoService;
 //JOBS
 use App\Jobs\SendSingleWhatsapp;
 //MODELS
@@ -26,7 +28,7 @@ class WhatsappController extends Controller
     // Orden de estados: solo se avanza, nunca se retrocede
     private const RANGO_ESTADOS = ['pendiente' => 0, 'enviado' => 1, 'entregado' => 2, 'abierto' => 3];
 
-    public function send(Request $request)
+    public function send(Request $request, SaldoService $saldos)
     {
         $user = Auth::user();
         $envioWhatsapp = null;
@@ -104,15 +106,15 @@ class WhatsappController extends Controller
                 ->predeterminadas()
                 ->first();
 
-            // 5. Crear registro
-            $envioWhatsapp = EnvioWhatsapp::create([
+            // 5. Crear registro, gastando un envío del saldo
+            $envioWhatsapp = $saldos->registrar($user->id, ConfiguracionEnvio::TIPO_WHATSAPP, fn (array $cupo) => EnvioWhatsapp::create($cupo + [
                 'user_id' => $user->id,
                 'plantilla_id' => $template->content_sid,
                 'phone' => $request->phone,
                 'contexto' => $contexto,
                 'status' => EnvioWhatsapp::STATUS_EN_COLA,
                 'filter_metadata' => $request->filter_metadata ?? [],
-            ]);
+            ]));
 
             // 6. Guardar el payload. NO se despacha aquí: el comando whatsapp:despachar
             //    lo encola cuando hay cupo, repartiendo equitativamente entre empresas.
@@ -132,13 +134,21 @@ class WhatsappController extends Controller
                 'message' => 'Mensaje de WhatsApp encolado correctamente.',
                 'envio_id' => $envioWhatsapp->id,
                 'status' => EnvioWhatsapp::STATUS_EN_COLA,
-                'credenciales_usadas' => $credencialUsuario ? 'propias' : 'sistema',
+                'credenciales_usadas' => $credencialUsuario?->propia ? 'propias' : 'sistema',
                 'limites' => $configWhatsapp ? [
                     'por_minuto' => $configWhatsapp->limite_por_minuto,
                     'por_hora' => $configWhatsapp->limite_por_hora,
                     'por_dia' => $configWhatsapp->limite_por_dia
                 ] : null
             ], 202);
+
+        } catch (SinSaldoException $e) {
+            // Al recargar debe poder reintentar el mismo mensaje
+            if ($cacheKeyDuplicado) {
+                Cache::forget($cacheKeyDuplicado);
+            }
+
+            return $e->respuesta();
 
         } catch (\Throwable $e) {
             Log::error('WhatsappController@send: Error fatal', [
@@ -152,6 +162,8 @@ class WhatsappController extends Controller
             }
 
             if ($envioWhatsapp) {
+                $saldos->devolver(ConfiguracionEnvio::TIPO_WHATSAPP, $envioWhatsapp->id);
+
                 try {
                     $envioWhatsapp->update(['status' => EnvioWhatsapp::STATUS_FALLIDO]);
 

@@ -34,6 +34,8 @@
         <env name="ECO_DB_DATABASE" value="eco_pruebas"/>
         <env name="ECO_DB_USERNAME" value="root"/>
         <env name="ECO_DB_PASSWORD" value=""/>
+        <!-- Sin esto los errores provocados en las pruebas se envían al Discord del .env -->
+        <env name="LOG_CHANNEL" value="null"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="QUEUE_CONNECTION" value="sync"/>

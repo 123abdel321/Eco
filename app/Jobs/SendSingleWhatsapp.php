@@ -5,6 +5,7 @@ namespace App\Jobs;
 use Illuminate\Bus\Queueable;
 use Illuminate\Bus\Batchable;
 use Illuminate\Support\Facades\Log;
+use App\Services\SaldoService;
 use App\Helpers\RateLimitingHelper;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Queue\InteractsWithQueue;
@@ -130,6 +131,7 @@ class SendSingleWhatsapp implements ShouldQueue
             $envioWhatsapp->plantilla_id = $this->contentSid;
             $envioWhatsapp->message_id = $sid;
             $envioWhatsapp->save();
+            app(SaldoService::class)->devolver(ConfiguracionEnvio::TIPO_WHATSAPP, $envioWhatsapp->id);
 
             EnvioWhatsappDetalle::create([
                 'id_whatsapp' => $envioWhatsapp->id,
@@ -205,6 +207,7 @@ class SendSingleWhatsapp implements ShouldQueue
         if (!in_array($envioWhatsapp->status, ['enviado', 'entregado', 'abierto'])) {
             $envioWhatsapp->status = EnvioWhatsapp::STATUS_FALLIDO;
             $envioWhatsapp->save();
+            app(SaldoService::class)->devolver(ConfiguracionEnvio::TIPO_WHATSAPP, $envioWhatsapp->id);
         }
     }
 

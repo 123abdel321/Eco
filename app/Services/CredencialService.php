@@ -52,6 +52,7 @@ class CredencialService
                 'credenciales' => $credenciales,
                 'activo' => true,
                 'es_predeterminado' => $esPredeterminado,
+                'propia' => true,
             ]);
 
             if ($esPredeterminado) {
@@ -69,6 +70,7 @@ class CredencialService
             'credenciales' => $credenciales,
             'activo' => true,
             'es_predeterminado' => $esPredeterminado,
+            'propia' => true,
             'estado_verificacion' => CredencialEnvio::PENDIENTE,
         ]);
 
@@ -148,6 +150,7 @@ class CredencialService
 
             // 3. Modificamos los campos para el nuevo usuario
             $newCredencial->user_id = $newUser->id;
+            $newCredencial->propia = false; // son las de Eco: sus envíos gastan saldo
 
             
             // Resetear el estado de verificación, ya que las credenciales clonadas no han sido verificadas por el nuevo usuario.

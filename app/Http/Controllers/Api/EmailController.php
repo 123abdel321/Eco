@@ -8,7 +8,9 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use App\Exceptions\SinSaldoException;
 use App\Http\Controllers\Controller;
+use App\Services\SaldoService;
 //JOBS
 use App\Jobs\SendSingleEmail;
 //MODELS
@@ -22,7 +24,7 @@ class EmailController extends Controller
     // Columnas reales por las que se permite filtrar en list()
     private const FILTRABLES = ['contexto', 'message_id'];
 
-    public function send(Request $request)
+    public function send(Request $request, SaldoService $saldos)
     {
         $user = Auth::user();
         $envioEmail = null;
@@ -73,14 +75,14 @@ class EmailController extends Controller
                 ->predeterminadas()
                 ->first();
 
-            // 4. Crear el registro
-            $envioEmail = EnvioEmail::create([
+            // 4. Crear el registro, gastando un envío del saldo
+            $envioEmail = $saldos->registrar($user->id, ConfiguracionEnvio::TIPO_EMAIL, fn (array $cupo) => EnvioEmail::create($cupo + [
                 'user_id' => $user->id,
                 'email' => $request->email,
                 'contexto' => $request->metadata['contexto'] ?? $request->aplicacion ?? 'email.api',
                 'status' => EnvioEmail::STATUS_EN_COLA,
                 'filter_metadata' => $request->filter_metadata ?? [],
-            ]);
+            ]));
 
             // 5. Despachar
             SendSingleEmail::dispatch(
@@ -103,13 +105,21 @@ class EmailController extends Controller
                 'message' => 'Email encolado para envío',
                 'envio_id' => $envioEmail->id,
                 'status' => EnvioEmail::STATUS_EN_COLA,
-                'credenciales_usadas' => $credencialUsuario ? 'propias' : 'sistema',
+                'credenciales_usadas' => $credencialUsuario?->propia ? 'propias' : 'sistema',
                 'limites' => $configEmail ? [
                     'por_minuto' => $configEmail->limite_por_minuto,
                     'por_hora' => $configEmail->limite_por_hora,
                     'por_dia' => $configEmail->limite_por_dia
                 ] : null
             ], 202);
+
+        } catch (SinSaldoException $e) {
+            // Al recargar debe poder reintentar con la misma llave
+            if ($cacheKeyIdempotencia) {
+                Cache::forget($cacheKeyIdempotencia);
+            }
+
+            return $e->respuesta();
 
         } catch (\Throwable $e) {
             // OJO: no se loguea $request->all() (incluye HTML y adjuntos en base64)
@@ -124,6 +134,8 @@ class EmailController extends Controller
             }
 
             if ($envioEmail) {
+                $saldos->devolver(ConfiguracionEnvio::TIPO_EMAIL, $envioEmail->id);
+
                 try {
                     $envioEmail->update(['status' => EnvioEmail::STATUS_FALLIDO]);
 

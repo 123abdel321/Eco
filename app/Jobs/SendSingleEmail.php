@@ -5,6 +5,7 @@ namespace App\Jobs;
 use Illuminate\Bus\Queueable;
 use Illuminate\Bus\Batchable;
 use Illuminate\Mail\Mailable;
+use App\Services\SaldoService;
 use App\Helpers\RateLimitingHelper;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -263,6 +264,7 @@ class SendSingleEmail implements ShouldQueue
             EnvioEmail::STATUS_DIFERIDO,
         ])) {
             $envioEmail->update(['status' => EnvioEmail::STATUS_FALLIDO]);
+            app(SaldoService::class)->devolver(ConfiguracionEnvio::TIPO_EMAIL, $envioEmail->id);
         }
     }
 

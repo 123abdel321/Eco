@@ -82,7 +82,14 @@ return [
     |
     */
 
-    'middleware' => ['web'],
+    'middleware' => ['web', 'auth'],
+
+    // Correos (separados por coma) de las cuentas de Eco que pueden ver Horizon.
+    // Vacío = nadie entra.
+    'emails' => array_values(array_filter(array_map(
+        fn ($correo) => strtolower(trim($correo)),
+        explode(',', (string) env('HORIZON_EMAILS', ''))
+    ))),
 
     /*
     |--------------------------------------------------------------------------

@@ -166,7 +166,10 @@ return [
         App\Providers\AppServiceProvider::class,
         App\Providers\AuthServiceProvider::class,
         // App\Providers\BroadcastServiceProvider::class,
-        // App\Providers\HorizonServiceProvider::class,
+        // Horizon no está instalado en local (Windows): solo se registra donde existe el paquete.
+        ...(class_exists(\Laravel\Horizon\HorizonApplicationServiceProvider::class)
+            ? [App\Providers\HorizonServiceProvider::class]
+            : []),
         App\Providers\EventServiceProvider::class,
         App\Providers\RouteServiceProvider::class,
     ])->toArray(),

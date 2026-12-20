@@ -10,7 +10,7 @@ class EnvioRecarga extends Model
 
     protected $table = 'envio_recargas';
 
-    protected $fillable = ['user_id', 'tipo', 'cantidad', 'valor', 'referencia'];
+    protected $fillable = ['user_id', 'tipo', 'cantidad', 'disponibles', 'valor', 'referencia', 'vence_at'];
 
-    protected $casts = ['user_id' => 'integer', 'cantidad' => 'integer'];
+    protected $casts = ['user_id' => 'integer', 'cantidad' => 'integer', 'disponibles' => 'integer', 'vence_at' => 'datetime'];
 }

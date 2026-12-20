@@ -18,7 +18,6 @@ class EnvioSaldo extends Model
         'periodo',
         'usados_mes',
         'excedidos_mes',
-        'saldo_comprado',
     ];
 
     protected $casts = [
@@ -26,6 +25,5 @@ class EnvioSaldo extends Model
         'sin_limite' => 'boolean',
         'usados_mes' => 'integer',
         'excedidos_mes' => 'integer',
-        'saldo_comprado' => 'integer',
     ];
 }

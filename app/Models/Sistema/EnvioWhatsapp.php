@@ -25,6 +25,7 @@ class EnvioWhatsapp extends Model
         'campos_adicionales',
         'filter_metadata',
         'cupo_origen',
+        'recarga_id',
     ];
 
     protected $casts = [

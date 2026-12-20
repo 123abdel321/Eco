@@ -174,6 +174,41 @@ class SaldosTest extends TestCase
         $this->assertSame('gratis', EnvioEmail::latest('id')->value('cupo_origen'));
     }
 
+    public function test_los_paquetes_vencen_y_se_gasta_primero_el_que_vence_antes(): void
+    {
+        $this->general('email', 0, true);
+        // 10 p. m. en Colombia: el día cuenta allá, no en UTC
+        $this->travelTo(now()->parse('2027-03-02 03:00:00 UTC'));
+        $this->recarga(['cantidad' => 2, 'referencia' => 'sin-vencer']);
+        $this->recarga(['cantidad' => 3, 'referencia' => 'larga', 'dias' => 60]);
+        $this->recarga(['cantidad' => 2, 'referencia' => 'corta', 'dias' => 30])
+            ->assertJsonPath('data.email.saldo_comprado', 7)
+            ->assertJsonPath('data.email.paquetes.0', ['disponibles' => 2, 'vence' => '2027-03-31'])
+            ->assertJsonPath('data.email.paquetes.2.vence', null);
+
+        $this->correo()->assertStatus(202);
+        $corta = EnvioRecarga::where('referencia', 'corta')->first();
+        $this->assertSame(1, $corta->disponibles);
+
+        // Última hora del 31 de marzo en Colombia: todavía sirve
+        $this->travelTo(now()->parse('2027-04-01 04:59:00 UTC'));
+        $this->getJson('/api/saldo')->assertJsonPath('data.email.disponibles', 6);
+        $this->travelTo(now()->parse('2027-04-01 05:00:00 UTC'));
+        $this->getJson('/api/saldo')->assertJsonPath('data.email.disponibles', 5);
+
+        // Devolver un envío de un paquete vencido no regala saldo en otro
+        app(SaldoService::class)->devolver('email', EnvioEmail::first()->id);
+        $this->assertSame(2, $corta->fresh()->disponibles);
+        $this->getJson('/api/saldo')->assertJsonPath('data.email.disponibles', 5);
+
+        for ($i = 0; $i < 5; $i++) {
+            $this->correo()->assertStatus(202);
+        }
+        $this->correo()->assertStatus(402);
+        $this->assertSame([2, 0, 0], EnvioRecarga::orderByRaw("FIELD(referencia, 'corta', 'larga', 'sin-vencer')")->pluck('disponibles')->all());
+        $this->recarga(['referencia' => 'x', 'dias' => 0])->assertStatus(422);
+    }
+
     public function test_credencial_propia_no_gasta_y_la_copia_de_eco_si(): void
     {
         $this->general('email', 0, true);
@@ -246,6 +281,8 @@ class SaldosTest extends TestCase
         $this->artisan('eco:saldos', ['--tipo' => 'email', '--cuenta' => $this->empresa->id, '--gratis' => 'general'])->assertSuccessful();
         $this->getJson('/api/saldo')->assertJsonPath('data.email.gratis_por_mes', 50);
         $this->artisan('eco:saldos', ['--tipo' => 'sms'])->assertFailed();
+        $this->correo();
+        $this->artisan('eco:saldos')->expectsOutputToContain('1 de email')->assertSuccessful();
         $this->artisan('eco:saldos')->expectsOutputToContain('sin límite')->assertSuccessful();
     }
 }

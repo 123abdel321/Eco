@@ -10,6 +10,7 @@ use App\Models\Sistema\EnvioRecarga;
 use App\Models\Sistema\EnvioSaldo;
 use App\Models\Sistema\EnvioWhatsapp;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -17,7 +18,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Única puerta al saldo de envíos: primero se gastan los gratis del mes y después los comprados.
+ * Única puerta al saldo de envíos: primero se gastan los gratis del mes y después los comprados,
+ * empezando por el paquete que vence antes.
  */
 class SaldoService
 {
@@ -39,7 +41,7 @@ class SaldoService
             }
 
             return DB::connection('eco')->transaction(
-                fn () => $crear(['cupo_origen' => $propia ? 'propio' : $this->gastar($userId, $tipo)]),
+                fn () => $crear($propia ? ['cupo_origen' => 'propio'] : $this->gastar($userId, $tipo)),
                 3
             );
         } catch (QueryException $e) {
@@ -63,7 +65,9 @@ class SaldoService
                     return;
                 }
 
+                $recargaId = $envio->recarga_id;
                 $envio->cupo_origen = null;
+                $envio->recarga_id = null;
                 $envio->save();
 
                 $saldo = $origen === 'propio' ? null : $this->bloquear($envio->user_id, $tipo);
@@ -72,7 +76,8 @@ class SaldoService
                 }
 
                 if ($origen === 'comprado') {
-                    $saldo->saldo_comprado++;
+                    // Vuelve al mismo paquete: si ya venció, no revive
+                    EnvioRecarga::whereKey($recargaId)->increment('disponibles');
                 } elseif ($this->periodo($envio->created_at) === $saldo->periodo) {
                     $columna = $origen === 'excedido' ? 'excedidos_mes' : 'usados_mes';
                     $saldo->$columna = max($saldo->$columna - 1, 0);
@@ -85,26 +90,24 @@ class SaldoService
     }
 
     /**
-     * Suma un paquete comprado. Devuelve false si esa referencia ya se había sumado.
+     * Suma un paquete comprado, que sirve $dias días (vacío: no vence). Devuelve false si esa referencia ya se había sumado.
      * @throws \DomainException si la referencia es de otra compra
      */
-    public function recargar(int $userId, string $tipo, int $cantidad, string $referencia, ?float $valor = null): bool
+    public function recargar(int $userId, string $tipo, int $cantidad, string $referencia, ?float $valor = null, ?int $dias = null): bool
     {
         $this->asegurar($userId, $tipo);
 
         try {
-            DB::connection('eco')->transaction(function () use ($userId, $tipo, $cantidad, $referencia, $valor) {
-                EnvioRecarga::create([
-                    'user_id' => $userId,
-                    'tipo' => $tipo,
-                    'cantidad' => $cantidad,
-                    'valor' => $valor,
-                    'referencia' => $referencia,
-                ]);
-                $saldo = $this->bloquear($userId, $tipo);
-                $saldo->saldo_comprado += $cantidad;
-                $saldo->save();
-            });
+            EnvioRecarga::create([
+                'user_id' => $userId,
+                'tipo' => $tipo,
+                'cantidad' => $cantidad,
+                'disponibles' => $cantidad,
+                'valor' => $valor,
+                'referencia' => $referencia,
+                // Hasta el final del último día, en hora de Colombia
+                'vence_at' => $dias ? now(self::ZONA)->addDays($dias)->endOfDay()->startOfSecond()->setTimezone(config('app.timezone')) : null,
+            ]);
 
             return true;
         } catch (UniqueConstraintViolationException) {
@@ -132,7 +135,8 @@ class SaldoService
         $delMes = $saldo?->periodo === $this->periodo();
 
         $usados = $delMes ? $saldo->usados_mes : 0;
-        $comprado = $saldo?->saldo_comprado ?? 0;
+        $paquetes = $this->vigentes($userId, $tipo)->get();
+        $comprado = (int) $paquetes->sum('disponibles');
         $gratis = $saldo?->gratis_por_mes ?? $config?->gratis_por_mes;
         $propia = $this->usaCredencialPropia($userId, $tipo);
         $sinLimite = $propia || $saldo?->sin_limite || $gratis === null;
@@ -144,6 +148,10 @@ class SaldoService
             'usados_mes' => $usados,
             'excedidos_mes' => $delMes ? $saldo->excedidos_mes : 0,
             'saldo_comprado' => $comprado,
+            'paquetes' => $paquetes->map(fn ($p) => [
+                'disponibles' => $p->disponibles,
+                'vence' => $p->vence_at?->copy()->setTimezone(self::ZONA)->format('Y-m-d'),
+            ])->all(),
             'disponibles' => $sinLimite ? null : max($gratis - $usados, 0) + $comprado,
             'bloquea_sin_saldo' => (bool) $config?->bloquear_sin_saldo,
         ];
@@ -154,8 +162,18 @@ class SaldoService
         return (bool) CredencialEnvio::obtenerCredencial($userId, $tipo)?->propia;
     }
 
-    private function gastar(int $userId, string $tipo): string
+    /** Paquetes con envíos y sin vencer, en el orden en que se gastan. */
+    private function vigentes(int $userId, string $tipo): Builder
     {
+        return EnvioRecarga::where('user_id', $userId)->where('tipo', $tipo)->where('disponibles', '>', 0)
+            ->where(fn ($q) => $q->whereNull('vence_at')->orWhere('vence_at', '>=', now()->setTimezone(config('app.timezone'))))
+            ->orderByRaw('vence_at IS NULL')->orderBy('vence_at')->orderBy('id');
+    }
+
+    /** Devuelve las columnas que identifican de dónde salió el envío. */
+    private function gastar(int $userId, string $tipo): array
+    {
+        $recarga = null;
         $saldo = $this->bloquear($userId, $tipo);
         $config = ConfiguracionEnvio::porTipo($tipo)->first();
         $gratis = $saldo->gratis_por_mes ?? $config?->gratis_por_mes;
@@ -166,9 +184,9 @@ class SaldoService
         } elseif ($gratis === null || $saldo->usados_mes < $gratis) {
             $origen = 'gratis';
             $saldo->usados_mes++;
-        } elseif ($saldo->saldo_comprado > 0) {
+        } elseif ($recarga = $this->vigentes($userId, $tipo)->lockForUpdate()->first()) {
             $origen = 'comprado';
-            $saldo->saldo_comprado--;
+            $recarga->decrement('disponibles');
         } elseif ($config?->bloquear_sin_saldo) {
             throw new SinSaldoException($tipo);
         } else {
@@ -177,7 +195,7 @@ class SaldoService
         }
         $saldo->save();
 
-        return $origen;
+        return ['cupo_origen' => $origen, 'recarga_id' => $recarga?->id];
     }
 
     /** Se crea fuera de la transacción: dos primeros envíos a la vez se bloquearían entre sí. */

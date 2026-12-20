@@ -4,6 +4,8 @@ namespace App\Console\Commands;
 
 use App\Models\Sistema\ConfiguracionEnvio;
 use App\Models\Sistema\EnvioSaldo;
+use App\Models\Sistema\EnvioEmail;
+use App\Models\Sistema\EnvioWhatsapp;
 use App\Models\User;
 use App\Services\SaldoService;
 use Illuminate\Console\Command;
@@ -106,7 +108,7 @@ class Saldos extends Command
         $nombres = User::whereIn('id', $filas->pluck('user_id'))->pluck('name', 'id');
 
         $this->table(
-            ['ID', 'Nombre', 'Tipo', 'Gratis/mes', 'Usados', 'Sin saldo', 'Comprados', 'Credencial'],
+            ['ID', 'Nombre', 'Tipo', 'Gratis/mes', 'Usados', 'Sin saldo', 'Comprados', 'Vence primero', 'Credencial'],
             $filas->map(function ($f) use ($saldos, $nombres) {
                 $r = $saldos->resumen($f->user_id, $f->tipo);
 
@@ -118,10 +120,19 @@ class Saldos extends Command
                     $r['usados_mes'],
                     $r['excedidos_mes'],
                     $r['saldo_comprado'],
+                    $r['paquetes'][0]['vence'] ?? '',
                     $r['credencial_propia'] ? 'propia' : 'de Eco',
                 ];
             })
         );
+
+        // Lo que de verdad se le paga al proveedor, para no pasarse del plan
+        foreach ($tipo ? [$tipo] : SaldoService::TIPOS as $t) {
+            $modelo = $t === ConfiguracionEnvio::TIPO_EMAIL ? EnvioEmail::class : EnvioWhatsapp::class;
+            $total = $modelo::where('created_at', '>=', now('America/Bogota')->startOfMonth()->setTimezone(config('app.timezone')))
+                ->where(fn ($q) => $q->whereNull('cupo_origen')->orWhere('cupo_origen', '<>', 'propio'))->count();
+            $this->line("Este mes, todas las cuentas con la credencial de Eco: {$total} de {$t}");
+        }
 
         return self::SUCCESS;
     }

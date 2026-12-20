@@ -29,6 +29,7 @@ class SaldoController extends Controller
             'cantidad' => 'required|integer|min:1|max:1000000',
             'referencia' => 'required|string|max:100',
             'valor' => 'nullable|numeric|min:0',
+            'dias' => 'nullable|integer|min:1|max:3650',
         ]);
         if ($validator->fails()) {
             return $this->invalido($validator);
@@ -41,7 +42,8 @@ class SaldoController extends Controller
                 $datos['tipo'],
                 (int) $datos['cantidad'],
                 $datos['referencia'],
-                isset($datos['valor']) ? (float) $datos['valor'] : null
+                isset($datos['valor']) ? (float) $datos['valor'] : null,
+                isset($datos['dias']) ? (int) $datos['dias'] : null
             );
         } catch (\DomainException $e) {
             return response()->json(['success' => false, 'message' => $e->getMessage()], 409);

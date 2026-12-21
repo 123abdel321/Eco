@@ -21,7 +21,8 @@ class CorreoMaestro extends Command
         {--remitente= : Correo remitente, de un dominio verificado en SES}
         {--nombre= : Nombre del remitente cuando la empresa no envía uno}
         {--usar= : Volver a una credencial maestra que ya existe, p. ej. --usar=sendgrid}
-        {--probar= : Después de guardar, enviar un correo de prueba a esta dirección}';
+        {--probar= : Después de guardar, enviar un correo de prueba a esta dirección}
+        {--puerto= : Puerto SMTP de SES (por defecto prueba 587 y luego 2587)}';
 
     protected $description = 'Configura Amazon SES (o vuelve a otro proveedor) como correo maestro de Eco';
 
@@ -30,7 +31,7 @@ class CorreoMaestro extends Command
         $actual = CredencialEnvio::obtenerCredencial(CredencialEnvio::MAESTRA, CredencialEnvio::TIPO_EMAIL);
         $this->line('Proveedor actual de la cuenta maestra: ' . ($actual?->proveedor ?? 'ninguno (se usa el .env)'));
 
-        $resultado = $this->option('usar') ? $this->usar($this->option('usar')) : $this->configurarSes();
+        $resultado = $this->option('usar') ? $this->usar($this->option('usar')) : $this->configurarSes($actual?->proveedor);
         if ($resultado !== self::SUCCESS) {
             return $resultado;
         }
@@ -38,7 +39,7 @@ class CorreoMaestro extends Command
         return $this->option('probar') ? $this->probar($this->option('probar')) : self::SUCCESS;
     }
 
-    private function configurarSes(): int
+    private function configurarSes(?string $anterior): int
     {
         $region = $this->option('region') ?: config('services.ses.region', 'us-east-1');
         $usuario = $this->option('usuario') ?: $this->ask('Usuario SMTP de SES');
@@ -51,25 +52,47 @@ class CorreoMaestro extends Command
             return self::FAILURE;
         }
 
-        $host = "email-smtp.{$region}.amazonaws.com";
+        if (str_ends_with(strtolower($remitente), '@tudominio.com')) {
+            $this->error('El remitente es el ejemplo (tudominio.com). Use uno de su dominio verificado, p. ej. facturas@portafolioerp.com.');
+            return self::FAILURE;
+        }
 
-        $this->line("Probando la conexión con {$host}...");
-        try {
-            $transporte = new EsmtpTransport($host, 587);
-            $transporte->setUsername($usuario);
-            $transporte->setPassword($clave);
-            $transporte->start();
-            $transporte->stop();
-        } catch (\Throwable $e) {
-            $this->error('SES rechazó la conexión: ' . $e->getMessage());
-            $this->line('No se cambió nada. Revise la región y que la contraseña sea la SMTP (no la clave secreta de IAM).');
+        $host = "email-smtp.{$region}.amazonaws.com";
+        $puerto = null;
+
+        // DigitalOcean y otros bloquean 587: SES también atiende STARTTLS en 2587
+        $puertos = $this->option('puerto') ? [(int) $this->option('puerto')] : [587, 2587];
+        foreach ($puertos as $intento) {
+            $this->line("Probando la conexión con {$host}:{$intento}...");
+            try {
+                $transporte = new EsmtpTransport($host, $intento);
+                $transporte->getStream()->setTimeout(15);
+                $transporte->setUsername($usuario);
+                $transporte->setPassword($clave);
+                $transporte->start();
+                $transporte->stop();
+                $puerto = $intento;
+                break;
+            } catch (\Throwable $e) {
+                $sinConexion = str_contains($e->getMessage(), 'Connection could not be established');
+                $this->warn(($sinConexion ? 'El servidor no logra conectarse a ese puerto' : 'SES rechazó el acceso') . ': ' . $e->getMessage());
+                if (!$sinConexion) {
+                    break; // Conectó pero no autenticó: otro puerto no lo arregla
+                }
+            }
+        }
+
+        if (!$puerto) {
+            $this->error('No se cambió nada.');
+            $this->line('Si el servidor no conecta: el proveedor bloquea el puerto (pruebe --puerto=2465 o pida a su hosting abrirlo).');
+            $this->line('Si SES rechaza el acceso: revise la región y que sean las credenciales SMTP de SES, no la clave secreta de IAM.');
             return self::FAILURE;
         }
 
         CredencialService::guardarCredenciales(CredencialEnvio::MAESTRA, CredencialEnvio::TIPO_EMAIL, CredencialEnvio::PROVEEDOR_SES, [
             'driver' => 'smtp',
             'host' => $host,
-            'port' => 587,
+            'port' => $puerto,
             'encryption' => 'tls',
             'username' => $usuario,
             'password' => $clave,
@@ -78,7 +101,9 @@ class CorreoMaestro extends Command
         ])->verificarCredenciales();
 
         $this->info('Listo: SES es el correo maestro. Las empresas sin credenciales propias ya envían por SES.');
-        $this->line('Para volver atrás: php artisan eco:correo-maestro --usar=sendgrid');
+        if ($anterior && $anterior !== CredencialEnvio::PROVEEDOR_SES) {
+            $this->line("Para volver atrás: php artisan eco:correo-maestro --usar={$anterior}");
+        }
 
         return self::SUCCESS;
     }

@@ -27,6 +27,9 @@ Route::controller(WhatsappController::class)->group(function () {
 });
 Route::controller(EmailController::class)->group(function () {
     Route::post('email/webhook', 'webHook');
+    // SNS manda varios eventos por correo: sin el límite de 60/min (la firma de AWS ya lo protege)
+    Route::post('email/webhook/ses', 'webHookSes')
+        ->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class . ':api');
 });
 //AUTH 
 Route::controller(AuthController::class)->group(function () {
@@ -52,6 +55,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('whatsapp/list', 'list');
         Route::post('whatsapp/send', 'send');
         Route::get('whatsapp/detail', 'detail');
+        Route::get('whatsapp/resumen', 'resumen');
+        Route::post('whatsapp/reenviar', 'reenviarVarios')->middleware('throttle:20,1');
+        Route::post('whatsapp/{id}/reenviar', 'reenviar')->whereNumber('id')->middleware('throttle:60,1');
     });
     // EMAIL
     Route::controller(EmailController::class)->group(function () {
@@ -59,6 +65,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('email/list', 'list');
         Route::post('email/send', 'send');
         Route::get('email/detail', 'detail');
+        Route::get('email/resumen', 'resumen');
+        Route::post('email/reenviar', 'reenviarVarios')->middleware('throttle:20,1');
+        Route::post('email/{id}/reenviar', 'reenviar')->whereNumber('id')->middleware('throttle:60,1');
     });
     //SALDO
     Route::get('saldo', [SaldoController::class, 'show']);

@@ -55,6 +55,11 @@ class SendSingleWhatsapp implements ShouldQueue
             return;
         }
 
+        // Se reemplazó por un reenvío mientras esperaba: el reenvío es el que sale
+        if ($envioWhatsapp->reenviado_a) {
+            return;
+        }
+
         // Idempotencia: si ya se envió, no reenviar (protege contra reintentos duplicados)
         if (in_array($envioWhatsapp->status, ['enviado', 'entregado', 'abierto'])) {
             return;

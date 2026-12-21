@@ -62,6 +62,11 @@ class SendSingleEmail implements ShouldQueue
             return;
         }
 
+        // Se reemplazó por un reenvío mientras esperaba: el reenvío es el que sale
+        if ($envioEmail->reenviado_a) {
+            return;
+        }
+
         // Idempotencia: si ya salió, no reenviar
         if (in_array($envioEmail->status, [
             EnvioEmail::STATUS_ENVIADO,
@@ -202,11 +207,8 @@ class SendSingleEmail implements ShouldQueue
             return Config::get('mail.default', 'smtp');
         }
 
-        $credencial = CredencialEnvio::porUsuario($this->userId)
-            ->porTipo(CredencialEnvio::TIPO_EMAIL)
-            ->activas()
-            ->predeterminadas()
-            ->first();
+        // Las copias de las maestras salen con la maestra vigente (ver CredencialEnvio::paraEnviar)
+        $credencial = CredencialEnvio::paraEnviar($this->userId, CredencialEnvio::TIPO_EMAIL);
 
         if (!$credencial) {
             return Config::get('mail.default', 'smtp');

@@ -11,6 +11,8 @@ use Illuminate\Support\Facades\Validator;
 use App\Exceptions\SinSaldoException;
 use App\Http\Controllers\Controller;
 use App\Services\SaldoService;
+use App\Services\ContenidoEnvioService;
+use App\Http\Controllers\Api\Concerns\GestionaReenvios;
 //JOBS
 use App\Jobs\SendSingleWhatsapp;
 //MODELS
@@ -28,7 +30,27 @@ class WhatsappController extends Controller
     // Orden de estados: solo se avanza, nunca se retrocede
     private const RANGO_ESTADOS = ['pendiente' => 0, 'enviado' => 1, 'entregado' => 2, 'abierto' => 3];
 
-    public function send(Request $request, SaldoService $saldos)
+    use GestionaReenvios;
+
+    protected function tipoEnvio(): string
+    {
+        return ConfiguracionEnvio::TIPO_WHATSAPP;
+    }
+
+    protected function modeloEnvio(): string
+    {
+        return EnvioWhatsapp::class;
+    }
+
+    protected function estadosResumen(): array
+    {
+        return [
+            ['entregado', 'abierto', 'leido'],
+            ['en_cola', 'pendiente', 'enviado'],
+        ];
+    }
+
+    public function send(Request $request, SaldoService $saldos, ContenidoEnvioService $contenidos)
     {
         $user = Auth::user();
         $envioWhatsapp = null;
@@ -118,13 +140,17 @@ class WhatsappController extends Controller
 
             // 6. Guardar el payload. NO se despacha aquí: el comando whatsapp:despachar
             //    lo encola cuando hay cupo, repartiendo equitativamente entre empresas.
+            $payload = [
+                'content_sid' => $template->content_sid,
+                'parameters' => $request->parameters,
+                'media_url' => $request->mediaUrl ?? null,
+            ];
             DB::connection('eco')->table('envios_whatsapp')->where('id', $envioWhatsapp->id)->update([
-                'payload' => json_encode([
-                    'content_sid' => $template->content_sid,
-                    'parameters' => $request->parameters,
-                    'media_url' => $request->mediaUrl ?? null,
-                ]),
+                'payload' => json_encode($payload),
             ]);
+
+            // El despachador borra el payload al encolar: se guarda aparte (cifrado, 30 días) para poder reenviarlo
+            $contenidos->guardar(ConfiguracionEnvio::TIPO_WHATSAPP, $envioWhatsapp, $payload);
 
             // 7. Respuesta
             $configWhatsapp = ConfiguracionEnvio::porTipo(ConfiguracionEnvio::TIPO_WHATSAPP)->first();
@@ -223,9 +249,7 @@ class WhatsappController extends Controller
             if ($hasta = $request->query('fecha_hasta')) {
                 $query->where('created_at', '<=', $hasta . ' 23:59:59');
             }
-            if ($estado = $request->query('estado')) {
-                $query->where('status', $estado);
-            }
+            $this->filtrarEstado($query, $request->query('estado'));
 
             $ignorados = [
                 'draw', 'start', 'length', 'search', 'order', 'columns', '_',
@@ -272,7 +296,8 @@ class WhatsappController extends Controller
             }
 
             // 8. Datos
-            $records = $query->skip($start)->take($length)->get();
+            $records = $query->skip($start)->take($length)->get()
+                ->map(fn (EnvioWhatsapp $envio) => $envio->setAttribute('reenvio', $envio->datosReenvio()));
 
             return response()->json([
                 'success' => true,

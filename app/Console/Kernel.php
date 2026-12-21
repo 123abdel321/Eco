@@ -15,6 +15,9 @@ class Kernel extends ConsoleKernel
         // Vive ~55 s por ejecución; en segundo plano para no bloquear otras tareas.
         // El propio comando usa un lock para que solo haya un despachador a la vez.
         $schedule->command('whatsapp:despachar')->everyMinute()->runInBackground();
+
+        // El contenido para reenvío se guarda 30 días
+        $schedule->command('envios:purgar-contenido')->dailyAt('03:30')->withoutOverlapping();
     }
 
     /**

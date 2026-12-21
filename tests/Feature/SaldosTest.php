@@ -183,12 +183,13 @@ class SaldosTest extends TestCase
         $this->recarga(['cantidad' => 3, 'referencia' => 'larga', 'dias' => 60]);
         $this->recarga(['cantidad' => 2, 'referencia' => 'corta', 'dias' => 30])
             ->assertJsonPath('data.email.saldo_comprado', 7)
-            ->assertJsonPath('data.email.paquetes.0', ['disponibles' => 2, 'vence' => '2027-03-31'])
+            ->assertJsonPath('data.email.paquetes.0', ['cantidad' => 2, 'disponibles' => 2, 'vence' => '2027-03-31'])
             ->assertJsonPath('data.email.paquetes.2.vence', null);
 
         $this->correo()->assertStatus(202);
         $corta = EnvioRecarga::where('referencia', 'corta')->first();
         $this->assertSame(1, $corta->disponibles);
+        $this->getJson('/api/saldo')->assertJsonPath('data.email.comprados_mes', 1);
 
         // Última hora del 31 de marzo en Colombia: todavía sirve
         $this->travelTo(now()->parse('2027-04-01 04:59:00 UTC'));

@@ -23,6 +23,10 @@ class CredencialEnvio extends Model
     const PROVEEDOR_TWILIO = 'twilio';
     const PROVEEDOR_SMTP = 'smtp';
     const PROVEEDOR_SENDGRID = 'sendgrid';
+    const PROVEEDOR_SES = 'ses'; // Amazon SES por SMTP
+
+    // Cuenta de Eco: sus credenciales son las que usan las empresas que no pusieron las propias
+    const MAESTRA = 1;
 
     // Estados de verificación
     const VERIFICADO = 'verificado';
@@ -135,6 +139,20 @@ class CredencialEnvio extends Model
     }
 
     /**
+     * La credencial con la que de verdad sale un envío. Una copia de las maestras (propia = 0) usa
+     * siempre la maestra vigente: así, cambiar de proveedor en la cuenta maestra cambia a todas las empresas.
+     */
+    public static function paraEnviar(?int $userId, string $tipo): ?self
+    {
+        $credencial = self::obtenerCredencial($userId, $tipo);
+        if (!$credencial || $credencial->propia || $userId === self::MAESTRA) {
+            return $credencial;
+        }
+
+        return self::obtenerCredencial(self::MAESTRA, $tipo) ?? $credencial;
+    }
+
+    /**
      * Marcar como predeterminada (desmarcar las demás del mismo tipo)
      */
     public function marcarComoPredeterminada(): void
@@ -211,7 +229,7 @@ class CredencialEnvio extends Model
      */
     private function verificarEmail(array $credenciales): bool
     {
-        if ($this->proveedor === self::PROVEEDOR_SMTP) {
+        if (in_array($this->proveedor, [self::PROVEEDOR_SMTP, self::PROVEEDOR_SES], true)) {
             if (empty($credenciales['host']) || empty($credenciales['port'])) {
                 throw new \Exception('Credenciales SMTP incompletas');
             }

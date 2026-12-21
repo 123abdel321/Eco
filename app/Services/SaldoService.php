@@ -141,14 +141,21 @@ class SaldoService
         $propia = $this->usaCredencialPropia($userId, $tipo);
         $sinLimite = $propia || $saldo?->sin_limite || $gratis === null;
 
+        $modelo = $tipo === ConfiguracionEnvio::TIPO_EMAIL ? EnvioEmail::class : EnvioWhatsapp::class;
+        $inicioMes = now(self::ZONA)->startOfMonth()->setTimezone(config('app.timezone'));
+        // Los devueltos quedan sin origen: solo cuenta lo que de verdad gastó paquete
+        $compradosMes = $modelo::where('user_id', $userId)->where('cupo_origen', 'comprado')->where('created_at', '>=', $inicioMes)->count();
+
         return [
             'sin_limite' => $sinLimite,
             'credencial_propia' => $propia,
             'gratis_por_mes' => $gratis,
             'usados_mes' => $usados,
             'excedidos_mes' => $delMes ? $saldo->excedidos_mes : 0,
+            'comprados_mes' => $compradosMes,
             'saldo_comprado' => $comprado,
             'paquetes' => $paquetes->map(fn ($p) => [
+                'cantidad' => $p->cantidad,
                 'disponibles' => $p->disponibles,
                 'vence' => $p->vence_at?->copy()->setTimezone(self::ZONA)->format('Y-m-d'),
             ])->all(),

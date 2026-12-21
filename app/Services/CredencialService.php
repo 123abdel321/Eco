@@ -105,7 +105,7 @@ class CredencialService
                 break;
 
             case CredencialEnvio::TIPO_EMAIL:
-                if ($proveedor === CredencialEnvio::PROVEEDOR_SMTP) {
+                if (in_array($proveedor, [CredencialEnvio::PROVEEDOR_SMTP, CredencialEnvio::PROVEEDOR_SES], true)) {
                     if (empty($credenciales['host'])) {
                         $errores[] = 'El host SMTP es requerido';
                     }

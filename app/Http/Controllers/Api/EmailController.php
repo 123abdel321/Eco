@@ -11,6 +11,9 @@ use Illuminate\Support\Facades\Validator;
 use App\Exceptions\SinSaldoException;
 use App\Http\Controllers\Controller;
 use App\Services\SaldoService;
+use App\Services\SnsService;
+use App\Services\ContenidoEnvioService;
+use App\Http\Controllers\Api\Concerns\GestionaReenvios;
 //JOBS
 use App\Jobs\SendSingleEmail;
 //MODELS
@@ -21,10 +24,30 @@ use App\Models\Sistema\ConfiguracionEnvio;
 
 class EmailController extends Controller
 {
+    use GestionaReenvios;
+
     // Columnas reales por las que se permite filtrar en list()
     private const FILTRABLES = ['contexto', 'message_id'];
 
-    public function send(Request $request, SaldoService $saldos)
+    protected function tipoEnvio(): string
+    {
+        return ConfiguracionEnvio::TIPO_EMAIL;
+    }
+
+    protected function modeloEnvio(): string
+    {
+        return EnvioEmail::class;
+    }
+
+    protected function estadosResumen(): array
+    {
+        return [
+            [EnvioEmail::STATUS_ENTREGADO, EnvioEmail::STATUS_LEIDO],
+            [EnvioEmail::STATUS_EN_COLA, EnvioEmail::STATUS_ENVIADO, EnvioEmail::STATUS_DIFERIDO],
+        ];
+    }
+
+    public function send(Request $request, SaldoService $saldos, ContenidoEnvioService $contenidos)
     {
         $user = Auth::user();
         $envioEmail = null;
@@ -83,6 +106,16 @@ class EmailController extends Controller
                 'status' => EnvioEmail::STATUS_EN_COLA,
                 'filter_metadata' => $request->filter_metadata ?? [],
             ]));
+
+            // 4b. Guardar el contenido (cifrado, 30 días) para poder reenviarlo si falla
+            $contenidos->guardar(ConfiguracionEnvio::TIPO_EMAIL, $envioEmail, [
+                'aplicacion' => $request->aplicacion,
+                'asunto' => $request->asunto,
+                'from_name' => $request->from_name ?? 'Portafolio ERP',
+                'html' => $request->html,
+                'archivos' => $request->archivos ?? [],
+                'metadata' => $request->metadata ?? [],
+            ]);
 
             // 5. Despachar
             SendSingleEmail::dispatch(
@@ -186,6 +219,10 @@ class EmailController extends Controller
                     'contexto',
                     'status',
                     'filter_metadata',
+                    'created_at',
+                    'contenido_hasta',
+                    'reenvio_de',
+                    'reenviado_a',
                     DB::raw("DATE_FORMAT(created_at, '%Y-%m-%d %T') AS fecha_creacion"),
                     DB::raw("DATE_FORMAT(updated_at, '%Y-%m-%d %T') AS fecha_edicion"),
                 ])
@@ -201,9 +238,7 @@ class EmailController extends Controller
             if ($request->filled('email')) {
                 $query->where('email', 'like', '%' . $request->email . '%');
             }
-            if ($request->filled('estado')) {
-                $query->where('status', $request->estado);
-            }
+            $this->filtrarEstado($query, $request->estado);
 
             // Filtros dinámicos
             $ignorados = [
@@ -248,7 +283,8 @@ class EmailController extends Controller
                 $query->orderBy('created_at', 'desc');
             }
 
-            $records = $query->skip($start)->take($length)->get();
+            $records = $query->skip($start)->take($length)->get()
+                ->map(fn (EnvioEmail $envio) => $envio->setAttribute('reenvio', $envio->datosReenvio()));
 
             return response()->json([
                 'success' => true,
@@ -438,6 +474,109 @@ class EmailController extends Controller
 
         // Siempre 200: si respondemos error, SendGrid reenvía todo el lote y duplicaría detalles
         return response()->json(['status' => 'ok']);
+    }
+
+    /**
+     * Eventos de Amazon SES (por un tópico de SNS). Cada correo se encuentra por el ID que SES
+     * devolvió al recibirlo, el mismo que guardó SendSingleEmail en message_id.
+     */
+    public function webHookSes(Request $request, SnsService $sns)
+    {
+        // SNS manda el JSON como text/plain: se lee el cuerpo crudo
+        $mensaje = json_decode($request->getContent(), true);
+
+        if (!is_array($mensaje) || !$sns->esValido($mensaje)) {
+            Log::warning('Webhook SES: mensaje inválido o de un tópico desconocido');
+            return response()->json(['status' => 'forbidden'], 403);
+        }
+
+        $tipo = $mensaje['Type'] ?? null;
+
+        if ($tipo === 'SubscriptionConfirmation') {
+            $confirmada = $sns->confirmarSuscripcion($mensaje);
+            Log::info('Webhook SES: suscripción a SNS ' . ($confirmada ? 'confirmada' : 'NO confirmada'), ['topic' => $mensaje['TopicArn'] ?? null]);
+            return response()->json(['status' => $confirmada ? 'ok' : 'error'], $confirmada ? 200 : 502);
+        }
+
+        if ($tipo !== 'Notification') {
+            return response()->json(['status' => 'ok']);
+        }
+
+        try {
+            $evento = json_decode($mensaje['Message'] ?? '', true);
+            if (is_array($evento)) {
+                $this->registrarEventoSes($evento);
+            }
+        } catch (\Throwable $e) {
+            Log::error('Error al procesar un evento del Webhook SES', ['error' => $e->getMessage()]);
+        }
+
+        // Siempre 200: si respondemos error, SNS reintenta y duplicaría detalles
+        return response()->json(['status' => 'ok']);
+    }
+
+    private function registrarEventoSes(array $evento): void
+    {
+        // Publicación de eventos (conjunto de configuración) trae eventType; las notificaciones de la identidad, notificationType
+        $tipoSes = $evento['eventType'] ?? $evento['notificationType'] ?? null;
+        $messageId = $evento['mail']['messageId'] ?? null;
+
+        $envio = $messageId ? EnvioEmail::where('message_id', $messageId)->first() : null;
+        if (!$envio) {
+            Log::warning('Webhook SES: no se encontró correo relacionado', ['message_id' => $messageId, 'event' => $tipoSes]);
+            return;
+        }
+
+        // Mismos nombres de evento que usaba SendGrid, para que el detalle y los reportes no cambien
+        [$eventoEco, $nuevoEstado] = match ($tipoSes) {
+            'Send' => ['processed', EnvioEmail::STATUS_ENVIADO],
+            'DeliveryDelay' => ['deferred', EnvioEmail::STATUS_DIFERIDO],
+            'Delivery' => ['delivered', EnvioEmail::STATUS_ENTREGADO],
+            'Open' => ['open', EnvioEmail::STATUS_LEIDO],
+            'Click' => ['click', null],
+            'Subscription' => ['unsubscribe', null],
+            'Bounce' => ['bounce', EnvioEmail::STATUS_FALLIDO], // SES solo avisa el rebote cuando ya dejó de reintentar
+            'Complaint' => ['spamreport', EnvioEmail::STATUS_FALLIDO],
+            'Reject', 'Rendering Failure' => ['dropped', EnvioEmail::STATUS_FALLIDO],
+            default => [$tipoSes ?? 'desconocido', null],
+        };
+
+        // Cada evento trae sus datos en una clave propia: bounce, delivery, open, deliveryDelay...
+        $clave = match ($tipoSes) {
+            'Rendering Failure' => 'failure',
+            'DeliveryDelay' => 'deliveryDelay',
+            default => lcfirst((string) $tipoSes),
+        };
+        $datos = is_array($evento[$clave] ?? null) ? $evento[$clave] : [];
+
+        [$codigo, $detalleError] = match ($tipoSes) {
+            'Bounce' => [
+                trim(($datos['bounceType'] ?? '') . ' ' . ($datos['bounceSubType'] ?? '')) ?: null,
+                $datos['bouncedRecipients'][0]['diagnosticCode'] ?? null,
+            ],
+            'Complaint' => ['complaint', 'El destinatario marcó el correo como spam' . (isset($datos['complaintFeedbackType']) ? " ({$datos['complaintFeedbackType']})" : '')],
+            'Reject' => ['reject', $datos['reason'] ?? null],
+            'Rendering Failure' => ['rendering_failure', $datos['errorMessage'] ?? null],
+            'DeliveryDelay' => [$datos['delayType'] ?? null, $datos['delayedRecipients'][0]['diagnosticCode'] ?? null],
+            default => [null, null],
+        };
+
+        if ($nuevoEstado && $this->debeActualizarEstado($envio->status, $nuevoEstado)) {
+            $envio->update(['status' => $nuevoEstado]);
+        }
+
+        $momento = $datos['timestamp'] ?? $evento['mail']['timestamp'] ?? null;
+
+        EnvioEmailDetalle::create([
+            'id_email' => $envio->id,
+            'email' => $datos['bouncedRecipients'][0]['emailAddress'] ?? $evento['mail']['destination'][0] ?? $envio->email,
+            'event' => $eventoEco,
+            'message_id' => $messageId,
+            'response' => json_encode($evento),
+            'timestamp' => $momento ? (strtotime($momento) ?: null) : null,
+            'error_code' => $codigo,
+            'error_message' => $detalleError,
+        ]);
     }
 
     /**

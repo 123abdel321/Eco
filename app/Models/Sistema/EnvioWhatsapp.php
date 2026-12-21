@@ -4,12 +4,13 @@ namespace App\Models\Sistema;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use App\Models\Sistema\Concerns\Reenviable;
 //MODELS
 use App\Models\User;
 
 class EnvioWhatsapp extends Model
 {
-    use HasFactory;
+    use HasFactory, Reenviable;
 
     protected $connection = 'eco';
 

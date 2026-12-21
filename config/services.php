@@ -29,6 +29,9 @@ return [
         'key' => env('AWS_ACCESS_KEY_ID'),
         'secret' => env('AWS_SECRET_ACCESS_KEY'),
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
+        // Eventos de los correos (entregado, abierto, rebote...): llegan por SNS a /api/email/webhook/ses
+        'sns_topic_arn' => env('SES_SNS_TOPIC_ARN'),
+        'validate_webhook' => env('SES_VALIDATE_WEBHOOK', true),
     ],
 
     'twilio' => [

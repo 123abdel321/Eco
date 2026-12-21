@@ -21,7 +21,8 @@ class CorreoMaestro extends Command
         {--remitente= : Correo remitente, de un dominio verificado en SES}
         {--nombre= : Nombre del remitente cuando la empresa no envía uno}
         {--usar= : Volver a una credencial maestra que ya existe, p. ej. --usar=sendgrid}
-        {--probar= : Después de guardar, enviar un correo de prueba a esta dirección}
+        {--probar= : Enviar un correo de prueba a esta dirección; si no sale, se vuelve al proveedor anterior}
+        {--con= : Con --probar: solo prueba esa credencial maestra (p. ej. --con=ses), sin activarla}
         {--puerto= : Puerto SMTP de SES (por defecto prueba 587 y luego 2587)}';
 
     protected $description = 'Configura Amazon SES (o vuelve a otro proveedor) como correo maestro de Eco';
@@ -31,12 +32,48 @@ class CorreoMaestro extends Command
         $actual = CredencialEnvio::obtenerCredencial(CredencialEnvio::MAESTRA, CredencialEnvio::TIPO_EMAIL);
         $this->line('Proveedor actual de la cuenta maestra: ' . ($actual?->proveedor ?? 'ninguno (se usa el .env)'));
 
+        $correo = $this->option('probar');
+
+        // Solo probar: no cambia el proveedor de nadie
+        if ($this->option('con')) {
+            if (!$correo) {
+                $this->error('Use --con junto con --probar=correo.');
+                return self::FAILURE;
+            }
+            $credencial = $this->maestraDe($this->option('con'));
+            if (!$credencial) {
+                $this->error("La cuenta maestra no tiene credenciales de correo de {$this->option('con')}.");
+                return self::FAILURE;
+            }
+
+            return $this->probar($correo, $credencial);
+        }
+
         $resultado = $this->option('usar') ? $this->usar($this->option('usar')) : $this->configurarSes($actual?->proveedor);
-        if ($resultado !== self::SUCCESS) {
+        if ($resultado !== self::SUCCESS || !$correo) {
             return $resultado;
         }
 
-        return $this->option('probar') ? $this->probar($this->option('probar')) : self::SUCCESS;
+        $nueva = CredencialEnvio::obtenerCredencial(CredencialEnvio::MAESTRA, CredencialEnvio::TIPO_EMAIL);
+        if ($this->probar($correo, $nueva) === self::SUCCESS) {
+            return self::SUCCESS;
+        }
+
+        // Si la prueba no sale, tampoco saldrían los correos de las empresas: se deja como estaba
+        if ($actual && $actual->id !== $nueva->id) {
+            $actual->marcarComoPredeterminada();
+            $this->warn("Se volvió a {$actual->proveedor}: las empresas siguen enviando como antes.");
+        }
+
+        return self::FAILURE;
+    }
+
+    private function maestraDe(string $proveedor): ?CredencialEnvio
+    {
+        return CredencialEnvio::porUsuario(CredencialEnvio::MAESTRA)
+            ->porTipo(CredencialEnvio::TIPO_EMAIL)
+            ->where('proveedor', $proveedor)
+            ->first();
     }
 
     private function configurarSes(?string $anterior): int
@@ -50,6 +87,11 @@ class CorreoMaestro extends Command
         if (!$usuario || !$clave || !filter_var($remitente, FILTER_VALIDATE_EMAIL)) {
             $this->error('Faltan el usuario, la contraseña o un remitente válido.');
             return self::FAILURE;
+        }
+
+        if (!preg_match('/^AKIA[A-Z0-9]{16}$/', $usuario)) {
+            $this->warn('Ese usuario no parece el "Nombre de usuario de SMTP" de SES (empieza por AKIA y tiene 20 caracteres).');
+            $this->warn('No use el nombre de usuario de IAM (ses-smtp-user...) ni credenciales de Mail Manager (inp-...).');
         }
 
         if (str_ends_with(strtolower($remitente), '@tudominio.com')) {
@@ -110,10 +152,7 @@ class CorreoMaestro extends Command
 
     private function usar(string $proveedor): int
     {
-        $credencial = CredencialEnvio::porUsuario(CredencialEnvio::MAESTRA)
-            ->porTipo(CredencialEnvio::TIPO_EMAIL)
-            ->where('proveedor', $proveedor)
-            ->first();
+        $credencial = $this->maestraDe($proveedor);
 
         if (!$credencial) {
             $this->error("La cuenta maestra no tiene credenciales de correo de {$proveedor}.");
@@ -127,9 +166,8 @@ class CorreoMaestro extends Command
         return self::SUCCESS;
     }
 
-    private function probar(string $correo): int
+    private function probar(string $correo, CredencialEnvio $credencial): int
     {
-        $credencial = CredencialEnvio::obtenerCredencial(CredencialEnvio::MAESTRA, CredencialEnvio::TIPO_EMAIL);
         $datos = $credencial->credenciales_desencriptadas;
         $mailer = 'prueba_maestro';
 

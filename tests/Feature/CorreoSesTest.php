@@ -175,6 +175,27 @@ class CorreoSesTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_si_la_prueba_no_sale_vuelve_al_proveedor_anterior_y_con_solo_prueba(): void
+    {
+        $maestra = $this->maestra();
+        $anterior = $this->credencial($maestra->id, 'twilio', true, 'smtp.sendgrid.net');
+        // Puerto cerrado: la prueba falla de inmediato
+        $ses = CredencialEnvio::create([
+            'user_id' => $maestra->id, 'tipo' => 'email', 'proveedor' => 'ses', 'propia' => true, 'activo' => true, 'es_predeterminado' => false,
+            'credenciales' => ['host' => '127.0.0.1', 'port' => 1, 'username' => 'u', 'password' => 'p', 'address' => 'facturas@portafolioerp.com'],
+        ]);
+
+        $this->artisan('eco:correo-maestro', ['--con' => 'ses', '--probar' => 'a@b.co'])->assertFailed();
+        $this->assertTrue($anterior->fresh()->es_predeterminado, '--con no cambia nada');
+        $this->assertFalse($ses->fresh()->es_predeterminado);
+
+        $this->artisan('eco:correo-maestro', ['--usar' => 'ses', '--probar' => 'a@b.co'])
+            ->expectsOutputToContain('Se volvió a twilio')
+            ->assertFailed();
+        $this->assertTrue($anterior->fresh()->es_predeterminado);
+        $this->assertFalse($ses->fresh()->es_predeterminado);
+    }
+
     public function test_el_webhook_no_tiene_el_limite_de_60_por_minuto(): void
     {
         for ($i = 0; $i < 65; $i++) {

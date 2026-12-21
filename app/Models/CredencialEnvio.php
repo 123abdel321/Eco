@@ -163,8 +163,11 @@ class CredencialEnvio extends Model
             ->where('id', '!=', $this->id)
             ->update(['es_predeterminado' => false]);
 
-        // Marcar esta como predeterminada
-        $this->update(['es_predeterminado' => true]);
+        // Marcar esta como predeterminada. Directo en la base: si este objeto ya decía true (cargado antes
+        // de que otra cambiara), update() no vería cambios y no guardaría nada
+        self::whereKey($this->id)->update(['es_predeterminado' => true]);
+        $this->es_predeterminado = true;
+        $this->syncOriginalAttribute('es_predeterminado');
     }
 
     /**

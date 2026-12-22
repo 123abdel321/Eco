@@ -257,6 +257,22 @@ class SaldosTest extends TestCase
         $cupo([])->assertStatus(422);
     }
 
+    public function test_busca_la_cuenta_por_correo_o_numero_con_su_saldo(): void
+    {
+        $this->getJson('/api/admin/cuentas?email=' . urlencode($this->empresa->email))->assertForbidden();
+
+        $this->putJson('/api/admin/cupos', ['user_id' => $this->empresa->id, 'tipo' => 'whatsapp', 'gratis_por_mes' => 300], self::CLAVE)->assertOk();
+
+        $this->getJson('/api/admin/cuentas?email=' . urlencode($this->empresa->email), self::CLAVE)->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.cuenta', $this->empresa->id)
+            ->assertJsonPath('data.0.whatsapp.gratis_por_mes', 300);
+
+        $this->getJson('/api/admin/cuentas?user_id=' . $this->empresa->id, self::CLAVE)->assertOk()->assertJsonPath('data.0.correo', $this->empresa->email);
+        $this->getJson('/api/admin/cuentas?email=nadie@test.co', self::CLAVE)->assertOk()->assertJsonCount(0, 'data');
+        $this->getJson('/api/admin/cuentas', self::CLAVE)->assertStatus(422);
+    }
+
     public function test_si_falla_el_saldo_el_envio_sale_sin_contar(): void
     {
         \Illuminate\Support\Facades\Log::shouldReceive('critical')->once()->andThrow(new \Exception('Discord caído'));

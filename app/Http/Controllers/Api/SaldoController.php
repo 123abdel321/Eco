@@ -74,6 +74,35 @@ class SaldoController extends Controller
         return $this->responder((int) $datos['user_id']);
     }
 
+    /**
+     * Solo Portafolio ERP: busca la cuenta de una empresa por su número o por el correo con que se registró
+     * (las de Máximo PH guardan su token en otra base). Devuelve cada cuenta con su saldo.
+     */
+    public function cuentas(Request $request): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'user_id' => 'required_without:email|nullable|integer',
+            'email' => 'required_without:user_id|nullable|string|max:191',
+        ]);
+        if ($validator->fails()) {
+            return $this->invalido($validator);
+        }
+
+        $usuarios = User::query()
+            ->when($request->filled('user_id'), fn ($q) => $q->whereKey((int) $request->user_id))
+            ->when(!$request->filled('user_id'), fn ($q) => $q->where('email', trim((string) $request->email)))
+            ->orderBy('id')->limit(5)->get(['id', 'name', 'email']);
+
+        return response()->json(['success' => true, 'data' => $usuarios->map(function (User $u) {
+            $fila = ['cuenta' => $u->id, 'nombre' => $u->name, 'correo' => $u->email];
+            foreach (SaldoService::TIPOS as $tipo) {
+                $fila[$tipo] = $this->saldos->resumen($u->id, $tipo);
+            }
+
+            return $fila;
+        })->values()]);
+    }
+
     private function reglas(): array
     {
         return [

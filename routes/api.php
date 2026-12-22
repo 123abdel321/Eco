@@ -41,6 +41,7 @@ Route::controller(AuthController::class)->group(function () {
 Route::controller(SaldoController::class)->middleware('clave.saldos')->prefix('admin')->group(function () {
     Route::post('recargas', 'recargar');
     Route::put('cupos', 'cupos');
+    Route::get('cuentas', 'cuentas');
 });
 
 //WITH TOKEN

@@ -51,4 +51,12 @@ return [
         'clave' => env('SALDOS_CLAVE'),
     ],
 
+    // Webhook de eventos de SendGrid (entregado, abierto, rebotado...). Sin la clave pública,
+    // Eco rechaza todos los eventos y los correos se quedan en "enviado".
+    // SendGrid > Settings > Mail Settings > Event Webhook > Signature Verification
+    'sendgrid' => [
+        'webhook_public_key' => env('SENDGRID_WEBHOOK_PUBLIC_KEY'),
+        'validate_webhook' => env('SENDGRID_VALIDATE_WEBHOOK', true),
+    ],
+
 ];

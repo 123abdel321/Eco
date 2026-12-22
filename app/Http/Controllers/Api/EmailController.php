@@ -640,10 +640,22 @@ class EmailController extends Controller
         $timestamp = $request->header('X-Twilio-Email-Event-Webhook-Timestamp');
 
         if (!$publicKey || !$firma || !$timestamp) {
+            Log::warning('Webhook Email: falta un dato para validar la firma', [
+                'clave_configurada' => (bool) $publicKey, // false: falta SENDGRID_WEBHOOK_PUBLIC_KEY o no se corrió config:cache
+                'llego_firma' => (bool) $firma,           // false: en SendGrid no está activo "Signed Event Webhook"
+                'llego_timestamp' => (bool) $timestamp,
+            ]);
             return false;
         }
 
-        $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split($publicKey, 64, "\n") . "-----END PUBLIC KEY-----\n";
+        // La clave se puede pegar con o sin las líneas BEGIN/END y con saltos de línea: se deja solo el base64
+        $base64 = preg_replace('/-----(BEGIN|END) PUBLIC KEY-----|\s+|"/', '', (string) $publicKey);
+        $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split($base64, 64, "\n") . "-----END PUBLIC KEY-----\n";
+
+        if (!openssl_pkey_get_public($pem)) {
+            Log::warning('Webhook Email: SENDGRID_WEBHOOK_PUBLIC_KEY no es una clave válida (¿se copió completa?)');
+            return false;
+        }
 
         $resultado = openssl_verify(
             $timestamp . $rawBody,
@@ -651,6 +663,10 @@ class EmailController extends Controller
             $pem,
             OPENSSL_ALGO_SHA256
         );
+
+        if ($resultado !== 1) {
+            Log::warning('Webhook Email: la firma no coincide con la clave (¿es la Verification Key del webhook Eco?)', ['timestamp' => $timestamp]);
+        }
 
         return $resultado === 1;
     }

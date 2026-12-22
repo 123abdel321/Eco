@@ -644,6 +644,10 @@ class EmailController extends Controller
                 'clave_configurada' => (bool) $publicKey, // false: falta SENDGRID_WEBHOOK_PUBLIC_KEY o no se corrió config:cache
                 'llego_firma' => (bool) $firma,           // false: en SendGrid no está activo "Signed Event Webhook"
                 'llego_timestamp' => (bool) $timestamp,
+                // Si el evento más viejo es de antes de activar la firma, es un reintento de SendGrid de un lote sin firmar
+                'eventos' => is_array($lote = json_decode($rawBody, true)) ? count($lote) : 0,
+                'evento_mas_viejo' => is_array($lote) && ($t = array_filter(array_column($lote, 'timestamp')))
+                    ? date('Y-m-d H:i:s', (int) min($t)) : null,
             ]);
             return false;
         }

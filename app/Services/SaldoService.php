@@ -150,6 +150,9 @@ class SaldoService
             'sin_limite' => $sinLimite,
             'credencial_propia' => $propia,
             'gratis_por_mes' => $gratis,
+            // El de todas las empresas, y si esta tiene uno propio (lo asigna Portafolio ERP)
+            'gratis_general' => $config?->gratis_por_mes,
+            'cupo_propio' => $saldo?->gratis_por_mes !== null || (bool) $saldo?->sin_limite,
             'usados_mes' => $usados,
             'excedidos_mes' => $delMes ? $saldo->excedidos_mes : 0,
             'comprados_mes' => $compradosMes,

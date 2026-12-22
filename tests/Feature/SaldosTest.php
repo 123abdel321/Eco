@@ -266,7 +266,9 @@ class SaldosTest extends TestCase
         $this->getJson('/api/admin/cuentas?email=' . urlencode($this->empresa->email), self::CLAVE)->assertOk()
             ->assertJsonCount(1, 'data')
             ->assertJsonPath('data.0.cuenta', $this->empresa->id)
-            ->assertJsonPath('data.0.whatsapp.gratis_por_mes', 300);
+            ->assertJsonPath('data.0.whatsapp.gratis_por_mes', 300)
+            ->assertJsonPath('data.0.whatsapp.cupo_propio', true)
+            ->assertJsonPath('data.0.email.cupo_propio', false);
 
         $this->getJson('/api/admin/cuentas?user_id=' . $this->empresa->id, self::CLAVE)->assertOk()->assertJsonPath('data.0.correo', $this->empresa->email);
         $this->getJson('/api/admin/cuentas?email=nadie@test.co', self::CLAVE)->assertOk()->assertJsonCount(0, 'data');

@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Builder;
 use App\Exceptions\ReenvioException;
 use App\Exceptions\SinSaldoException;
 use App\Services\ReenvioService;
+use App\Services\SinSaldoService;
 
 /**
  * Reenvío, resumen y filtro "no enviados" de un canal. El controlador define tipoEnvio() y modeloEnvio().
@@ -23,7 +24,7 @@ trait GestionaReenvios
 
     /**
      * El filtro de estado acepta un estado real o un grupo del resumen:
-     * no_enviados, entregados, en_camino (en cola sin atascarse o enviado sin confirmar) y reenvios.
+     * no_enviados, sin_saldo, entregados, en_camino (en cola sin atascarse o enviado sin confirmar) y reenvios.
      */
     protected function filtrarEstado(Builder $query, ?string $estado): void
     {
@@ -35,11 +36,19 @@ trait GestionaReenvios
 
         match ($estado) {
             'no_enviados' => $query->noEnviados(),
+            'sin_saldo' => $this->filtrarSinSaldo($query),
             'entregados' => $query->whereIn('status', $entregados),
             'en_camino' => $this->filtrarEnCamino($query, $enCamino),
             'reenvios' => $query->whereNotNull('reenvio_de'),
             default => $query->where('status', $estado),
         };
+    }
+
+    /** Los que no salieron por falta de saldo y siguen sin reenviar. */
+    private function filtrarSinSaldo(Builder $query): Builder
+    {
+        return $query->where('status', 'fallido')->whereNull('reenviado_a')
+            ->whereHas('detalles', fn ($d) => $d->where('event', SinSaldoService::EVENTO));
     }
 
     private function filtrarEnCamino(Builder $query, array $estados): Builder
@@ -93,6 +102,7 @@ trait GestionaReenvios
                     'en_camino' => $this->filtrarEnCamino(clone $base, $enCamino)->count(),
                     'no_enviados' => (clone $base)->noEnviados()->count(),
                     'reenviados' => (clone $base)->whereNotNull('reenvio_de')->count(),
+                    'sin_saldo' => $this->filtrarSinSaldo(clone $base)->count(),
                 ],
             ]);
         } catch (\Throwable $e) {

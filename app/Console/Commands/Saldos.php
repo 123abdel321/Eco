@@ -18,7 +18,8 @@ class Saldos extends Command
                             {--cuenta= : ID de la cuenta; sin ella, el cambio es para todas}
                             {--gratis= : Envíos gratis por mes; "general" devuelve la cuenta al valor de todas}
                             {--sin-limite= : si o no, para una cuenta}
-                            {--bloquear= : si o no, para todas: rechazar los envíos sin saldo}';
+                            {--bloquear= : si o no, para todas: rechazar los envíos sin saldo}
+                            {--reiniciar-mes : Pone en cero lo usado este mes (gratis y sin saldo); no toca los paquetes comprados}';
 
     protected $description = 'Muestra el consumo del mes de cada cuenta, o cambia los envíos gratis y el bloqueo';
 
@@ -29,11 +30,12 @@ class Saldos extends Command
         $gratis = $this->option('gratis');
         $sinLimite = $this->option('sin-limite');
         $bloquear = $this->option('bloquear');
+        $reiniciar = (bool) $this->option('reiniciar-mes');
 
         if ($tipo !== null && !in_array($tipo, SaldoService::TIPOS, true)) {
             return $this->fallar('El tipo debe ser email o whatsapp.');
         }
-        if ($gratis === null && $sinLimite === null && $bloquear === null) {
+        if ($gratis === null && $sinLimite === null && $bloquear === null && !$reiniciar) {
             return $this->listar($saldos, $tipo, $cuenta);
         }
 
@@ -49,9 +51,38 @@ class Saldos extends Command
             }
         }
 
+        if ($cuenta !== null && (!ctype_digit($cuenta) || !User::whereKey($cuenta)->exists())) {
+            return $this->fallar("No existe la cuenta {$cuenta}.");
+        }
+        if ($cuenta !== null && $bloquear !== null) {
+            return $this->fallar('--bloquear es para todas: quita --cuenta.');
+        }
+        if ($cuenta === null && $sinLimite !== null) {
+            return $this->fallar('--sin-limite necesita --cuenta.');
+        }
+
+        // Primero el contador en cero y después el límite: así nadie queda bloqueado entre un paso y otro
+        if ($reiniciar) {
+            $this->reiniciarMes($tipo, $cuenta);
+        }
+        if ($gratis === null && $sinLimite === null && $bloquear === null) {
+            return $this->listar($saldos, $tipo, $cuenta);
+        }
+
         return $cuenta !== null
             ? $this->cambiarCuenta($saldos, $tipo, $cuenta, $gratis, $sinLimite, $bloquear)
             : $this->cambiarTodas($tipo, $gratis, $sinLimite, $bloquear);
+    }
+
+    /** Lo usado este mes vuelve a cero: los envíos ya hechos no cambian y los paquetes comprados tampoco. */
+    private function reiniciarMes(string $tipo, ?string $cuenta): void
+    {
+        $periodo = now('America/Bogota')->format('Y-m');
+        $filas = EnvioSaldo::where('tipo', $tipo)
+            ->when($cuenta !== null, fn ($q) => $q->where('user_id', $cuenta))
+            ->update(['periodo' => $periodo, 'usados_mes' => 0, 'excedidos_mes' => 0, 'updated_at' => now()]);
+
+        $this->info("{$tipo}: lo usado en {$periodo} quedó en cero para " . ($cuenta !== null ? "la cuenta {$cuenta}" : "{$filas} cuentas") . '.');
     }
 
     private function cambiarCuenta(SaldoService $saldos, string $tipo, string $cuenta, ?string $gratis, ?string $sinLimite, ?string $bloquear): int
@@ -59,10 +90,6 @@ class Saldos extends Command
         if ($bloquear !== null) {
             return $this->fallar('--bloquear es para todas: quita --cuenta.');
         }
-        if (!ctype_digit($cuenta) || !User::whereKey($cuenta)->exists()) {
-            return $this->fallar("No existe la cuenta {$cuenta}.");
-        }
-
         $cambios = [];
         if ($gratis !== null) {
             $cambios['gratis_por_mes'] = $gratis === 'general' ? null : (int) $gratis;

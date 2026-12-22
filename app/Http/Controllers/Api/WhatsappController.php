@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Validator;
 use App\Exceptions\SinSaldoException;
 use App\Http\Controllers\Controller;
 use App\Services\SaldoService;
+use App\Services\SinSaldoService;
 use App\Services\ContenidoEnvioService;
 use App\Http\Controllers\Api\Concerns\GestionaReenvios;
 //JOBS
@@ -169,12 +170,25 @@ class WhatsappController extends Controller
             ], 202);
 
         } catch (SinSaldoException $e) {
-            // Al recargar debe poder reintentar el mismo mensaje
-            if ($cacheKeyDuplicado) {
+            // Queda en la lista como no enviado, con su contenido, para reenviarlo al comprar
+            $retenido = app(SinSaldoService::class)->retener(ConfiguracionEnvio::TIPO_WHATSAPP, [
+                'user_id' => $user->id,
+                'plantilla_id' => $template->content_sid,
+                'phone' => $request->phone,
+                'contexto' => $contexto,
+                'filter_metadata' => $request->filter_metadata ?? [],
+            ], [
+                'content_sid' => $template->content_sid,
+                'parameters' => $request->parameters,
+                'media_url' => $request->mediaUrl ?? null,
+            ], $e->getMessage());
+
+            // Sin guardar, debe poder reintentar el mismo mensaje; guardado, repetirlo lo duplicaría
+            if (!$retenido && $cacheKeyDuplicado) {
                 Cache::forget($cacheKeyDuplicado);
             }
 
-            return $e->respuesta();
+            return $e->respuesta($retenido?->id);
 
         } catch (\Throwable $e) {
             Log::error('WhatsappController@send: Error fatal', [

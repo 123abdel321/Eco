@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Validator;
 use App\Exceptions\SinSaldoException;
 use App\Http\Controllers\Controller;
 use App\Services\SaldoService;
+use App\Services\SinSaldoService;
 use App\Services\SnsService;
 use App\Services\ContenidoEnvioService;
 use App\Http\Controllers\Api\Concerns\GestionaReenvios;
@@ -147,12 +148,27 @@ class EmailController extends Controller
             ], 202);
 
         } catch (SinSaldoException $e) {
-            // Al recargar debe poder reintentar con la misma llave
-            if ($cacheKeyIdempotencia) {
+            // Queda en la lista como no enviado, con su contenido, para reenviarlo al comprar.
+            // La llave se conserva: repetir la misma petición crearía otro igual
+            $retenido = app(SinSaldoService::class)->retener(ConfiguracionEnvio::TIPO_EMAIL, [
+                'user_id' => $user->id,
+                'email' => $request->email,
+                'contexto' => $request->metadata['contexto'] ?? $request->aplicacion ?? 'email.api',
+                'filter_metadata' => $request->filter_metadata ?? [],
+            ], [
+                'aplicacion' => $request->aplicacion,
+                'asunto' => $request->asunto,
+                'from_name' => $request->from_name ?? 'Portafolio ERP',
+                'html' => $request->html,
+                'archivos' => $request->archivos ?? [],
+                'metadata' => $request->metadata ?? [],
+            ], $e->getMessage());
+
+            if (!$retenido && $cacheKeyIdempotencia) {
                 Cache::forget($cacheKeyIdempotencia);
             }
 
-            return $e->respuesta();
+            return $e->respuesta($retenido?->id);
 
         } catch (\Throwable $e) {
             // OJO: no se loguea $request->all() (incluye HTML y adjuntos en base64)

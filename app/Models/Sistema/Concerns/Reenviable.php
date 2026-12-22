@@ -63,15 +63,17 @@ trait Reenviable
     /** Lo que la pantalla necesita de cada fila de la lista. */
     public function datosReenvio(): array
     {
-        $error = $this->relationLoaded('detalles')
-            ? $this->detalles->sortByDesc('id')->first(fn ($d) => !empty($d->error_message))?->error_message
+        $ultimo = $this->relationLoaded('detalles')
+            ? $this->detalles->sortByDesc('id')->first(fn ($d) => !empty($d->error_message))
             : null;
 
         return [
             'reenviable' => $this->esReenviable(),
             'motivo_no_reenviable' => $this->motivoNoReenviable(),
             'atascado' => $this->estaAtascado(),
-            'ultimo_error' => $error,
+            'ultimo_error' => $ultimo?->error_message,
+            // No salió porque no había saldo (SinSaldoService): se reenvía al comprar
+            'sin_saldo' => $this->status === 'fallido' && $ultimo?->event === 'sin_saldo',
         ];
     }
 }

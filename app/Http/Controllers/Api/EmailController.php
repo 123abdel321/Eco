@@ -432,13 +432,23 @@ class EmailController extends Controller
                 // 3. Buscar el envío (siempre acotado al email del evento cuando existe)
                 $envio = null;
 
+                // Sin firma, cualquiera puede llamar este webhook: solo se acepta un id completo de SendGrid
+                // (22 caracteres, sin comodines) y, si el evento trae correo, debe coincidir con el del envío.
+                if ($trackingId && !preg_match('/^[A-Za-z0-9_-]{16,}$/', $trackingId)) {
+                    $trackingId = null;
+                }
+
                 if ($trackingId) {
-                    $envio = EnvioEmail::where('message_id', 'LIKE', $trackingId . '%')->first();
+                    $envio = EnvioEmail::where('message_id', 'LIKE', str_replace('_', '\\_', $trackingId) . '%')
+                        ->when($email, fn ($q) => $q->where('email', $email))
+                        ->first();
                 }
 
                 // Fallback por smtp-id. Se protege contra null: where('col', null) coincidiría con TODOS los NULL
                 if (!$envio && $smtpId) {
-                    $envio = EnvioEmail::where('message_id', $smtpId)->first();
+                    $envio = EnvioEmail::where('message_id', $smtpId)
+                        ->when($email, fn ($q) => $q->where('email', $email))
+                        ->first();
                 }
 
                 if (!$envio) {

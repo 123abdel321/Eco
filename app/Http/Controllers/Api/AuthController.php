@@ -23,6 +23,30 @@ class AuthController extends Controller
     public function register(Request $request, CredencialService $credencialService)
     {
         try {
+            // Portafolio ERP y Máximo PH comparten cuenta: una copropiedad de Máximo también tiene
+            // empresa en Portafolio, con el mismo correo. Con reutilizar_cuenta, si el correo ya existe
+            // se entrega un token de esa misma cuenta (mismo saldo y mismos envíos) en vez de fallar.
+            // Solo llega aquí quien envía la clave de registro (middleware clave.registro).
+            $reutilizar = $request->boolean('reutilizar_cuenta');
+
+            if ($reutilizar && $request->filled('email')) {
+                $existente = User::where('email', trim((string) $request->input('email')))->first();
+                if ($existente) {
+                    $plainTextToken = $existente->createToken('auth_token')->plainTextToken;
+
+                    return response()->json([
+                        'access_token' => $plainTextToken,
+                        'token_type' => 'Bearer',
+                        'existente' => true,
+                        'user' => [
+                            'id' => $existente->id,
+                            'name' => $existente->name,
+                            'email' => $existente->email,
+                        ]
+                    ], 200);
+                }
+            }
+
             // Validar los datos de entrada
             $validatedData = $request->validate([
                 'name' => 'required|string|max:255',

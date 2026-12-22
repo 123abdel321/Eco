@@ -56,7 +56,9 @@ return [
     // SendGrid > Settings > Mail Settings > Event Webhook > Signature Verification
     'sendgrid' => [
         'webhook_public_key' => env('SENDGRID_WEBHOOK_PUBLIC_KEY'),
-        'validate_webhook' => env('SENDGRID_VALIDATE_WEBHOOK', true),
+        // Apagada: SendGrid reintenta lotes sin firma y se perdían los estados. El webhook solo actualiza
+        // envíos cuyo id completo y correo coinciden. Para exigir la firma: SENDGRID_VALIDATE_WEBHOOK=true
+        'validate_webhook' => env('SENDGRID_VALIDATE_WEBHOOK', false),
     ],
 
 ];

@@ -145,10 +145,12 @@ class CredencialEnvio extends Model
     public static function paraEnviar(?int $userId, string $tipo): ?self
     {
         $credencial = self::obtenerCredencial($userId, $tipo);
-        if (!$credencial || $credencial->propia || $userId === self::MAESTRA) {
+        if ($userId === self::MAESTRA || ($credencial && $credencial->propia)) {
             return $credencial;
         }
 
+        // Copias de la maestra, empresas sin ninguna credencial (ya gastan saldo como "de Eco") y envíos
+        // sin usuario: todos con la maestra vigente. El .env solo queda si la maestra no tiene correo.
         return self::obtenerCredencial(self::MAESTRA, $tipo) ?? $credencial;
     }
 

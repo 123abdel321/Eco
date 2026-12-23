@@ -152,6 +152,14 @@ class SendSingleEmail implements ShouldQueue
                 $mailable->from($fromAddress, $fromName);
             }
 
+            // SES por SMTP: nombrar el conjunto de configuración para que publique los eventos (entregado, abierto, clic...)
+            $conjuntoSes = Config::get('services.ses.configuration_set');
+            if ($conjuntoSes && str_contains((string) ($mailerConfig['host'] ?? ''), 'amazonaws.com')) {
+                $mailable->withSymfonyMessage(function ($mensaje) use ($conjuntoSes) {
+                    $mensaje->getHeaders()->addTextHeader('X-SES-CONFIGURATION-SET', $conjuntoSes);
+                });
+            }
+
             // 6. Enviar
             $response = Mail::mailer($driver)->to($this->email)->send($mailable);
 
@@ -203,11 +211,8 @@ class SendSingleEmail implements ShouldQueue
      */
     private function configurarDriverDeEnvio(): string
     {
-        if (!$this->userId) {
-            return Config::get('mail.default', 'smtp');
-        }
-
-        // Las copias de las maestras salen con la maestra vigente (ver CredencialEnvio::paraEnviar)
+        // Lo que no sale con credenciales propias (copias de la maestra, empresas sin credencial y envíos
+        // sin usuario) sale con la maestra vigente. Ver CredencialEnvio::paraEnviar
         $credencial = CredencialEnvio::paraEnviar($this->userId, CredencialEnvio::TIPO_EMAIL);
 
         if (!$credencial) {
@@ -228,7 +233,7 @@ class SendSingleEmail implements ShouldQueue
 
         unset($creds['driver']);
 
-        $driverName = "user_{$this->userId}_{$driver}";
+        $driverName = 'user_' . ($this->userId ?: 'sistema') . "_{$driver}";
         Config::set("mail.mailers.{$driverName}", $creds);
 
         return $driverName;

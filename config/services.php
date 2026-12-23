@@ -32,6 +32,9 @@ return [
         // Eventos de los correos (entregado, abierto, rebote...): llegan por SNS a /api/email/webhook/ses
         'sns_topic_arn' => env('SES_SNS_TOPIC_ARN'),
         'validate_webhook' => env('SES_VALIDATE_WEBHOOK', true),
+        // Conjunto de configuración con destino SNS (Delivery, Open, Click, Bounce...). Por SMTP, SES solo
+        // publica eventos y rastrea aperturas/clics si el correo lo nombra o la identidad lo tiene por defecto
+        'configuration_set' => env('SES_CONFIGURATION_SET'),
     ],
 
     'twilio' => [
